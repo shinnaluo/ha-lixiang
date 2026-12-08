@@ -4,6 +4,16 @@
 
 ---
 
+## [1.7.11] — 2026-12-08
+
+接 1.7.10 的尾巴，把剩下三个 workflow 的 Action 版本一起推平，顺手消掉一条误报。
+
+- `draft-release.yml` / `pr-guard.yml` / `sync-labels.yml`：`actions/checkout@v4 → v5`
+- `draft-release.yml`：版本号不高于已有 tag 时（手动发正式版后的正常情况）原来打
+  `::error::`，CI 里看着像挂了；改成 `::warning::`，语义是「跳过自动草稿」，不是故障
+
+---
+
 ## [1.7.10] — 2026-12-08
 
 无功能变更，只做「结构清账」和「CI 别骗人」。

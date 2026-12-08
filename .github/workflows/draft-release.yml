@@ -18,7 +18,7 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with:
           fetch-depth: 0
 
@@ -34,7 +34,8 @@ jobs:
           pip install -q packaging
           IS_INCREASED=$(python3 -c "from packaging import version; print(version.parse('$NEW_VERSION') > version.parse('$OLD_VERSION'))")
           if [ "$IS_INCREASED" != "True" ]; then
-            echo "::error::新版本 $NEW_VERSION 不大于旧版本 $OLD_VERSION — 跳过"
+            # tag 已存在 = 本次版本已发布（常见：手动建了正式版），不是故障，降为 warning
+            echo "::warning::版本 $NEW_VERSION 不高于已有 tag $LATEST_TAG —— 本次跳过自动草稿"
             echo "compare_result=skip" >> $GITHUB_OUTPUT
             exit 0
           fi
