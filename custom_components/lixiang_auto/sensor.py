@@ -397,6 +397,7 @@ _VEHICLE_INFO_ATTRS = (
 #:
 #: `_attr_unrecorded_attributes` 让它们**保留在 state 里**（前端照常读），
 #: 但不落库、不进历史。对卡片零影响，对 recorder 是数量级的减负。
+
 _UNRECORDED_ATTRS = frozenset({
     "车型", "车系", "车型能力",
     "上报时间", "数据年龄", "轮询时间",
@@ -633,12 +634,10 @@ class LiCarSensor(CoordinatorEntity, RestoreSensor):
                 key in (data.get("vss") or {}),
                 ((data.get("vss") or {}).get(key) or {}).get("computed"),
                 len((data.get("vss") or {})))
-        # ★ 2026-10-18 诊断留存（debug 级，不吵）：M 系（理想ONE）在 HA 上
-        #   出现  且 UI 日志不打印栈，
-        #   难以定位是哪个实体抛的。开了 debug 就能从最后一条定位元凶。
-        _LOGGER.debug("sensor 取值: key=%s state_class=%r unit=%r", key,
-                      getattr(self.entity_description, "state_class", None),
-                      getattr(self.entity_description, "native_unit_of_measurement", None))
+        # ★ 2026-12-09 删掉这里原来的 `_LOGGER.debug("sensor 取值: ...")`。
+        #   它每条取值都跑一遍（198 个实体 × 每轮多次读取 = 每秒数百次），
+        #   而 HA 的 native_value 会被状态机/属性/记录器重复调用 —— 纯白烧 CPU。
+        #   真需要排查时看下面 range_total 那条就够了（只对单个 key 生效）。
         _out = render_value(key, val, sig, data)
 
         # ★★ 2026-10-18 修「数值型 sensor 把 HA 监听器搞崩」（实测 396 次/6h）
@@ -709,7 +708,7 @@ class LiCarSensor(CoordinatorEntity, RestoreSensor):
         #   实测场景：Vehicle.Cabin.CLTC.EnduranceMil（总续航）在 L6 上
         #   连续 112 轮缺席，而 App 在别的车型上会显示它。
         if self.entity_description.key in (
-                (self.coordinator.data or {}).get("unsupported_keys") or set()):
+                (self.coordinator.data or {}).get("unsupported_keys") or ()):
             return None
 
         # ★ 2026-10-10 修：派生信号（computed，path="" + compute）**没有 ts**，
@@ -766,7 +765,7 @@ class LiCarSensor(CoordinatorEntity, RestoreSensor):
         data = self.coordinator.data or {}
 
         # ① 数据驱动门控判定为「该车型不支持」
-        if key in (data.get("unsupported_keys") or set()):
+        if key in (data.get("unsupported_keys") or ()):
             return False
 
         # ② 服务端返回了路径但从未上报（ts 为空/0）

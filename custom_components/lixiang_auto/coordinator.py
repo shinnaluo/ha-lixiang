@@ -98,6 +98,33 @@ ABSENT_MINUTES_TO_UNSUPPORTED = 150
 ABSENT_POLLS_TO_UNSUPPORTED = 30
 
 
+#: 派生信号（signals 里 compute 字符串）→ 已编译函数。
+#   ★ 2026-12-09：原来每轮每个派生信号都要 `eval(字符串, {...signals.__dict__})` ——
+#     eval 每次都要重新编译，而且先把整个 signals 模块的 __dict__（几百项）复制一遍。
+#     这是每 60 秒必跑的路径，纯白烧 CPU。现在只编一次。
+_COMPUTE_FNS: dict = {}
+_EVAL_GLOBALS: dict | None = None
+
+
+def _compute_fn(expr: str):
+    """把 compute 表达式编译成函数（带 math / signals 的全局命名空间）。"""
+    global _EVAL_GLOBALS
+    fn = _COMPUTE_FNS.get(expr)
+    if fn is not None:
+        return fn
+    if _EVAL_GLOBALS is None:
+        import math as _math
+
+        from . import signals as _signals_mod
+
+        _EVAL_GLOBALS = {**_signals_mod.__dict__, "math": _math}
+    _compute = expr           # 名字沿用原调用处，便于对照阅读
+    _eval_globals = _EVAL_GLOBALS
+    fn = eval(_compute, _eval_globals)  # noqa: S307 —— 表达式来自仓库内静态表
+    _COMPUTE_FNS[expr] = fn
+    return fn
+
+
 def _absent_threshold_polls(interval_seconds: int) -> int:
     """把「缺席多久算不支持」换算成轮数。
 
@@ -364,8 +391,9 @@ class LiCarCoordinator(DataUpdateCoordinator[dict]):
                 [sp.path for sp in by_freq(Freq.MID)],
                 [sp.path for sp in by_freq(Freq.LOW)],
             )
-        hi, mid, lo = cls._paths_cache
-        return list(hi), list(mid), list(lo)
+        # ★ 2026-12-09：不再每轮 `list(...)` 复制三份（调用方只读）。
+        #   需要可写的副本时由调用方自己复制 —— 见 _async_update_data。
+        return cls._paths_cache
 
     #: 兜底路径缓存（signals.py 没声明、但 VSS_PATHS 里有的）
     _fallback_cache: list[str] | None = None
@@ -906,7 +934,9 @@ class LiCarCoordinator(DataUpdateCoordinator[dict]):
             # 兜底：signals.py 里没有、但 VSS_PATHS 里有的路径
             #   （避免新增路径时被漏掉）
             # ★ 2026-12-08：列表只算一次（见 _fallback_paths）
-            hi_paths.extend(self._fallback_paths())
+            # ★ 2026-12-09：缓存里的列表是共享的，要扩就得先复制 —— 否则
+            #   兜底路径会被一轮轮重复追加进缓存（越跑越长）。
+            hi_paths = [*hi_paths, *self._fallback_paths()]
 
             try:
                 # 高频：每轮都拉
@@ -975,21 +1005,20 @@ class LiCarCoordinator(DataUpdateCoordinator[dict]):
                 #   ★ 2026-10-10 修：compute 字符串里的函数（如 _sum_range）
                 #     定义在 signals 模块 —— eval 必须带上它的 globals，
                 #     否则 NameError（实测：range_total_cltc/wltc 一直 unknown）。
-                import math as _math
-                from . import signals as _signals_mod
-                _eval_globals = {**_signals_mod.__dict__, "math": _math}
                 for _k, _spec in _SIGNALS.items():
                     _compute = getattr(_spec, "compute", None)
                     if _compute and _k not in data["vss"]:
                         try:
-                            _fn = eval(_compute, _eval_globals)
-                            _raw = _fn(data["vss"])
+                            _raw = _compute_fn(_compute)(data["vss"])
                             data["vss"][_k] = {"value": _raw, "computed": True}
-                            _LOGGER.debug("派生信号 %s = %r（输入键 %s）",
-                                          _k, _raw,
-                                          [kk for kk in ("range_elec_cltc","range_fuel_cltc",
-                                                         "range_elec_wltc","range_fuel_wltc")
-                                           if kk in data["vss"]] or "无")
+                            # ★ 2026-12-09：这条日志的入参（列表推导）原来
+                            #   不管 debug 开没开都要算一遍 —— 先判级别再拼。
+                            if _LOGGER.isEnabledFor(10):  # logging.DEBUG
+                                _LOGGER.debug(
+                                    "派生信号 %s = %r（输入键 %s）", _k, _raw,
+                                    [kk for kk in ("range_elec_cltc", "range_fuel_cltc",
+                                                   "range_elec_wltc", "range_fuel_wltc")
+                                     if kk in data["vss"]] or "无")
                         except Exception as _err:  # noqa: BLE001
                             _LOGGER.debug("派生信号 %s 计算失败: %s", _k, _err)
 

@@ -21,8 +21,10 @@ import base64
 from datetime import datetime
 import hashlib
 import hmac
+import http.client
 import json
 import logging
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -1237,25 +1239,31 @@ class LiApiClient:
 
     # ---------- x-chj 签名请求 ----------
 
-    def _signed_call(self, method: str, path: str, body: str, bearer: str) -> dict:
+    def _signed_call(self, method: str, path: str, body: str, bearer: str,
+                     keepalive: bool = False) -> dict:
         """签名调用。★ 2026-10-10：签名错误（100005）时自愈并重试一次。
 
         自愈会把客户端身份换成本设备派生身份（_recover_signature_error），
         因为身份是客户端级共享状态，所以只要任一签名调用触发自愈，
         其余通道（任务大师 / travel）随之受益。
+
+        ★ 2026-12-09：`keepalive=True` 走连接复用（见 _http_json_ka）。
+          只给【幂等的只读接口】用（VSS 批量读 / 通知列表 / 任务列表）——
+          车控这类有副作用的 POST 一律走原路径，绝不重发。
         """
         try:
-            resp = self._signed_call_raw(method, path, body, bearer)
+            resp = self._signed_call_raw(method, path, body, bearer, keepalive)
         except LiApiError as err:
             if is_signature_error(err) and self._recover_signature_error():
-                return self._signed_call_raw(method, path, body, bearer)
+                return self._signed_call_raw(method, path, body, bearer, keepalive)
             raise
         # 100005 也可能以 HTTP 200 + {"code":100005} 返回（不抛异常）
         if is_signature_error(resp) and self._recover_signature_error():
-            return self._signed_call_raw(method, path, body, bearer)
+            return self._signed_call_raw(method, path, body, bearer, keepalive)
         return resp
 
-    def _signed_call_raw(self, method: str, path: str, body: str, bearer: str) -> dict:
+    def _signed_call_raw(self, method: str, path: str, body: str, bearer: str,
+                         keepalive: bool = False) -> dict:
         ts = str(int(time.time() * 1000))
         nonce = str(uuid.uuid4())
         if body:
@@ -1280,6 +1288,11 @@ class LiApiClient:
             "Authorization": f"Bearer {bearer}",
             "User-Agent": f"m01/{SIGN_APP_VERSION} (iPad; iOS 16.7.12; Scale/2.00)",
         }
+        if keepalive:
+            # ★ 2026-12-09：复用连接（少一次 TCP+TLS 握手）。失败自动退回下面的
+            #   urllib 路径，错误语义与之前完全一致。
+            return _http_json_ka(method, path, headers,
+                                 body.encode() if body else None)
         req = urllib.request.Request(
             API_APP + path, method=method,
             headers=headers, data=body.encode() if body else None)
@@ -1366,7 +1379,8 @@ class LiApiClient:
     _TRAVEL_AL = "zh-CN,en-AS;q=0.9"
     _TRAVEL_META = '{"code":102004, "language":"zh"}'
 
-    def _signed_call_travel(self, method: str, path: str, body: str, bearer: str) -> dict:
+    def _signed_call_travel(self, method: str, path: str, body: str, bearer: str,
+                            keepalive: bool = False) -> dict:
         """travel 接口专用：用 App 头 + 同步重算签名。
 
         签名覆盖 Accept / Content-Language，所以这两个值变了必须一起改签名数据。
@@ -1408,6 +1422,11 @@ class LiApiClient:
             "accept": self._TRAVEL_ACCEPT,
             "Authorization": f"Bearer {bearer}",
         }
+        if keepalive:
+            # ★ 2026-12-09：M 系每轮一次 real-time-state，也复用连接省握手；
+            #   只读 GET 用，出任何连接层异常都会自动回退 urllib 原路径。
+            return _http_json_ka(method, path, headers,
+                                 body.encode() if body else None)
         req = urllib.request.Request(API_APP + path, method=method, headers=headers,
                                      data=body.encode() if body else None)
 
@@ -1430,7 +1449,8 @@ class LiApiClient:
           这些车型 `vss:get-batch` 恒返 `access_denied`，只能走这条。
         """
         path = f"/ssp-as-mobile-api/v3-0/vehicles/{self._vin}/real-time-state"
-        r = self._signed_call_travel("GET", path, "", self._travel_bearer())
+        r = self._signed_call_travel("GET", path, "", self._travel_bearer(),
+                                    keepalive=True)
         # ★ 2026-10-19：缓存最近一帧，供车型判据使用。
         #   M 系响应的顶层字段是【只有 M 系才有】的车型指纹 ⇒ 事实判据，
         #   不依赖取不到的 modelId / platform。
@@ -2100,7 +2120,8 @@ class LiApiClient:
             body = json.dumps({"vin": self._vin, "paths": batch})
             try:
                 resp = self._signed_call(
-                    "POST", "/ssp-cloud-vss-service/mobile/vss/get-batch", body, tok)
+                    "POST", "/ssp-cloud-vss-service/mobile/vss/get-batch",
+                    body, tok, keepalive=True)
             except LiApiError as err:
                 # 400 invalid_path: 整批失败
                 if "400" in str(err) or "invalid_path" in str(err):
@@ -2203,7 +2224,7 @@ class LiApiClient:
         tok = self._get_mms_token()
         q = (f"?appId={MMS_APP_ID}&channelType={channel_type}"
              f"&pageSize={page_size}&pageNumber={page}")
-        r = self._signed_call("GET", EP_MMS_MESSAGE + q, "", tok)
+        r = self._signed_call("GET", EP_MMS_MESSAGE + q, "", tok, keepalive=True)
         data = r.get("data") or {}
         return data.get("elements") or []
 
@@ -3175,6 +3196,76 @@ def _hac_key_bytes(hac_key: str) -> bytes:
 
 
 _SSL_CTX = None
+
+#: 线程局部 HTTPS 连接（urllib 每条请求都会重新握手，白花 100~300ms CPU+RTT）
+_KA = threading.local()
+
+
+def _ka_host() -> str:
+    return urllib.parse.urlsplit(API_APP).netloc
+
+
+def _ka_conn(timeout: int = 20):
+    """取本线程的连接，没有就建一条（线程池复用 → 连接也跟着复用）。"""
+    conn = getattr(_KA, "conn", None)
+    if conn is None:
+        conn = http.client.HTTPSConnection(
+            _ka_host(), timeout=timeout, context=_ssl_ctx())
+        _KA.conn = conn
+    return conn
+
+
+def _ka_drop() -> None:
+    """把本线程的连接丢掉（出过错 / 服务端要求关闭时调用）。"""
+    conn = getattr(_KA, "conn", None)
+    _KA.conn = None
+    if conn is not None:
+        try:
+            conn.close()
+        except Exception:  # noqa: BLE001
+            pass
+
+
+def _http_json_ka(method: str, path: str, headers: dict, body: bytes | None):
+    """带连接复用的 JSON 调用（**只给幂等只读接口用**）。
+
+    设计取舍：
+      · 只要不是「拿到响应后的业务错误」，一律丢弃连接并退回 urllib 原路径 ——
+        宁可多一次握手，也不改变任何既有错误语义；
+      · 因此即使 keep-alive 跟服务端不兼容，最差也只是回到今天的行为。
+    """
+    try:
+        conn = _ka_conn()
+        conn.request(method, path, body=body, headers=headers)
+        resp = conn.getresponse()
+        raw = resp.read()
+        status = resp.status
+        if resp.will_close:
+            _ka_drop()
+    except Exception:  # noqa: BLE001 —— 连接层问题：退回 urllib
+        _ka_drop()
+        return _http_json_urllib(method, path, headers, body)
+
+    if status >= 400:
+        raise LiApiError(
+            f"{method} {path}: HTTP {status} {raw.decode(errors='replace')[:200]}")
+    try:
+        return json.loads(raw.decode())
+    except Exception:  # noqa: BLE001
+        raise LiApiError(f"{method} {path}: 响应不是 JSON: {raw[:80]!r}")
+
+
+def _http_json_urllib(method: str, path: str, headers: dict, body: bytes | None):
+    """原路径（每条请求新建连接），keep-alive 失败时的兜底。"""
+    req = urllib.request.Request(API_APP + path, method=method, headers=headers,
+                                 data=body)
+    try:
+        with urllib.request.urlopen(req, context=_ssl_ctx(), timeout=20) as resp:
+            return json.loads(resp.read().decode())
+    except urllib.error.HTTPError as e:
+        raise LiApiError(
+            f"{method} {path}: HTTP {e.code} {e.read().decode()[:200]}")
+
 
 def _ssl_ctx():
     global _SSL_CTX
