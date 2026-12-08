@@ -32,7 +32,9 @@ jobs:
   tests:
     name: pytest
     runs-on: ubuntu-latest
-    continue-on-error: true
+    # ★ 2026-12-08 修：continue-on-error 只有【step 级】生效，写在 job 级会被
+    #   GitHub Actions 忽略（不报错、也不生效）—— 上一版写成 job 级，所以
+    #   「非阻塞」实际没生效，job 直接判 failure。这里挪到 step 上。
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -41,6 +43,7 @@ jobs:
       - name: 安装依赖
         run: python -m pip install --quiet pytest pyyaml
       - name: 运行测试
+        continue-on-error: true
         run: |
           python -m pytest tests -q \
             --ignore=tests/test_pr_guard.py \

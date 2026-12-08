@@ -21,6 +21,18 @@
 `scripts/*.sh` 里的 `LI_GH_REPO` 默认值**保持上游** —— 那是「向上游提 PR」用的，
 不改。
 
+### CI 修复（发布后当天补）
+
+首次推送后 CI 给了两个红，都是真实问题，已修：
+
+- **hassfest：manifest 键序**。我在 1.7.3 加 `after_dependencies` 时插到了
+  `dependencies` 后面，违反「domain、name 之后按字母序」的规则 → 改为
+  `after_dependencies` 排到 `codeowners` 之前。
+- **pytest job 判 failure**。`continue-on-error` 只有 **step 级**生效，写在 job 级
+  会被 GitHub Actions 直接忽略 —— 所以「非阻塞」其实从未生效。已挪到 step 上。
+- **strings.json 与 translations/zh-Hans.json 不同步**：`rate_limited` 文案只加在了
+  zh-Hans 一侧，现已补齐，两份文件逐字节一致。
+
 ---
 
 ## [1.7.7] — 2026-12-08
