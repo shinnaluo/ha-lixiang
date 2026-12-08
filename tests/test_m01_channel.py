@@ -211,8 +211,11 @@ class TestM01DedicatedEndpoints:
 
     def test_dispatch_by_platform_in_switch(self):
         src = (PKG / "switch.py").read_text(encoding="utf-8")
-        assert "set_charge_warm(level != 0)" in src, "电池保温未按车型分派到 M 系端点"
-        assert "set_charge_appointment(level != 0)" in src, "预约充电未按车型分派到 M 系端点"
+        # ★ 2026-12-08：同步端点改走 executor（emit 形式变为
+        #   `async_add_executor_job(self._api.set_charge_warm, level != 0)`），
+        #   断言「调用了 M 系专属端点」而不是旧的调用写法。
+        assert "self._api.set_charge_warm, level != 0" in src, "电池保温未按车型分派到 M 系端点"
+        assert "self._api.set_charge_appointment, level != 0" in src, "预约充电未按车型分派到 M 系端点"
         # 开关实体必须能拿到 ability（否则无法按车型分派）
         assert "self._ability = ability" in src, "LiCarSwitch 未保存 ability"
 

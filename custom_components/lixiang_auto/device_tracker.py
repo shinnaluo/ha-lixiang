@@ -56,6 +56,11 @@ class LiCarTracker(CoordinatorEntity, TrackerEntity):
     _attr_has_entity_name = True
     _attr_name = "车辆位置"
     _attr_icon = "mdi:navigation-variant"
+    # ★ 2026-12-08：定位细节属性不进历史库（state 里仍然保留，地图/卡片照常读）。
+    _unrecorded_attributes = frozenset({
+        "海拔", "朝向", "速度", "卫星数", "GPS时间",
+        "上报时间", "定位有效", "连续无效次数", "漂移过滤",
+    })
 
     def __init__(self, coordinator, vin: str) -> None:
         super().__init__(coordinator)
@@ -67,8 +72,22 @@ class LiCarTracker(CoordinatorEntity, TrackerEntity):
         }
         self._last_ll: tuple[float, float] | None = None
         self._invalid_count = 0
+        # ★ 2026-12-08：一次 state 写入会读 latitude / longitude / attributes
+        #   三次 —— 每轮都重复 json.loads 同一个值。按 data 对象缓存解析结果。
+        self._loc_cache_key: object | None = None
+        self._loc_cache_val: dict | None = None
 
     def _loc(self) -> dict | None:
+        """解析出的定位（同一份 coordinator.data 内复用，避免重复 json.loads）。"""
+        data = self.coordinator.data
+        if self._loc_cache_key is data:
+            return self._loc_cache_val
+        val = self._parse_loc()
+        self._loc_cache_key = data
+        self._loc_cache_val = val
+        return val
+
+    def _parse_loc(self) -> dict | None:
         """解析 VSS 定位数据。
 
         ★ 数据质量说明（2026-09-23 实测）

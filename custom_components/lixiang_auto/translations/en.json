@@ -107,10 +107,12 @@
     "step": {
       "init": {
         "title": "Li Auto options",
-        "description": "Adjust polling and control behaviour.",
+        "description": "Adjust polling and control behaviour.\n\nThe two background pollers below are **on by default**; each one is an independent request source, so turning off what you do not use saves that traffic.\nChanges reload the integration automatically.",
         "data": {
           "scan_interval": "Polling interval (seconds)",
-          "enable_control": "Enable remote control"
+          "enable_control": "Enable remote control",
+          "enable_task_master": "Poll the Task Master list (off = no requests; task entities keep their last snapshot)",
+          "enable_notify_poll": "Poll vehicle notifications / alerts (off = no requests; no lixiang_auto_notification events)"
         }
       }
     }

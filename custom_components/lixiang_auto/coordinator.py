@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from datetime import timedelta
 
@@ -10,6 +11,10 @@ from homeassistant.exceptions import ConfigEntryAuthFailed
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 
 from .const import scan_interval_seconds, DOMAIN, LOGGER_NAME, SCAN_INTERVAL_SECONDS, TASK_POLL_INTERVAL_SECONDS, TASK_FORCE_REFRESH_COOLDOWN
+from .const import (
+    CONF_ENABLE_TASK_MASTER,
+    DEFAULT_ENABLE_TASK_MASTER,
+)
 from .pake_login import is_credential_rejection
 from .m01_state import map_realtime_state
 from .signals import VSS_PATHS_COMPAT as VSS_PATHS
@@ -23,6 +28,8 @@ from . import vehicle_role as _vr
 #   家人账号会陷入「拉取失败 → 60s 重试 → 无限刷屏」的循环，
 #   且用户无法自行解决（属服务端限制，非配置问题）。
 _OWNER_ONLY_NOTICE = "仅车主账号可用（服务端按账号角色限制）"
+#: ★ 2026-12-08：任务大师在选项里被关闭时的说明（写进实体属性，避免看起来像故障）
+_TASK_DISABLED_NOTICE = "任务大师已在「集成选项」中关闭（不再轮询）"
 
 #: 任务大师的【永久性失败】特征（服务端给出的确定性结论，非临时故障）
 #:
@@ -64,9 +71,41 @@ def _is_permanent_task_error(msg: str) -> bool:
 _LOGGER = logging.getLogger(LOGGER_NAME)
 
 
-#: ★ 连续多少轮「本批健康但该 key 始终缺席」才判定车型不支持。
-#:   30 轮 × 5 分钟 ≈ 2.5 小时 —— 足够避开偶发丢包，又不会让用户等太久。
+#: ★ 2026-12-08：车辆【离线/休眠】时的轮询退避（秒）。
+#:
+#:   车停着的时间远多于开着：原来离线时仍按用户设置（默认 60s）空转，
+#:   每轮都要打在线探测 + 云端 basics，一天上千次请求 —— 既耗配额，
+#:   也更容易撞上单设备登录的限制。离线后主动退避到 ≥5 分钟，
+#:   车辆一上线（探测到 online）立刻恢复用户设定的间隔。
+OFFLINE_BACKOFF_SECONDS = 300
+
+#: ★ 2026-12-08：`client.update()`（basics）的缓存时长（秒）。
+#:
+#:   basics 是账号/车辆元数据（deviceId、车辆角色、vehicleInfo、昵称），
+#:   实测几分钟内不会变；原来每轮都拉一次，等于每个轮询周期多一轮请求。
+#:   缓存 10 分钟 → 在线场景请求数直接少一档；车辆元数据变化最迟 10 分钟生效
+#:   （在线状态不依赖它，见 _async_update_data 里用在线探测回填 vehicle_status）。
+BASICS_TTL_SECONDS = 600
+
+#: 连续多少轮「本批健康但该 key 始终缺席」才判定车型不支持。
+#:
+#: ★ 2026-12-08：从「固定 30 轮」改为「按时间换算」。
+#:   原注释写的是「30 轮 × 5 分钟 ≈ 2.5 小时」，但默认间隔后来改成 60s，
+#:   于是实际只有 30 分钟 —— 一次信号延迟就会被判死。
+#:   现在以【时长】为准，轮数由实际间隔换算（见 _absent_threshold_polls）。
+ABSENT_MINUTES_TO_UNSUPPORTED = 150
+#: 历史常量：5 分钟档位下与上面的时长等价（150 / 5 = 30）。
 ABSENT_POLLS_TO_UNSUPPORTED = 30
+
+
+def _absent_threshold_polls(interval_seconds: int) -> int:
+    """把「缺席多久算不支持」换算成轮数。
+
+    interval_seconds 未知（<=0）时退回历史常量。
+    """
+    if interval_seconds <= 0:
+        return ABSENT_POLLS_TO_UNSUPPORTED
+    return max(3, int(ABSENT_MINUTES_TO_UNSUPPORTED * 60 / interval_seconds))
 
 
 def _jitter(seconds: int, ratio: float = 0.1) -> int:
@@ -140,15 +179,27 @@ class LiCarCoordinator(DataUpdateCoordinator[dict]):
     def __init__(self, hass: HomeAssistant, client, li_api=None,
                  entry=None) -> None:
         _opts = getattr(entry, "options", None)
+        _configured = scan_interval_seconds(_opts)
         super().__init__(
             hass,
             _LOGGER,
             name=DOMAIN,
-            update_interval=timedelta(
-                seconds=_jitter(scan_interval_seconds(_opts))),
+            update_interval=timedelta(seconds=_jitter(_configured)),
             always_update=False,
         )
         self._entry = entry
+        # ★ 2026-12-08：任务大师轮询开关。关掉后 `_async_update_data` 完全不碰
+        #   任务列表接口（连"非车主"角色判定都省了），任务实体停在最后一次快照。
+        #   注意：create/update/delete_task 三个服务不受影响 —— 它们直连接口。
+        self._task_master_enabled = bool(
+            (_opts or {}).get(CONF_ENABLE_TASK_MASTER,
+                              DEFAULT_ENABLE_TASK_MASTER))
+        # ★ 2026-12-08：用户设定的间隔（不含抖动）与离线退避间隔。
+        #   运行期按在线状态在两者间切换（见 _adapt_interval）：
+        #   离线 → 退避；重新在线 → 立刻回到用户设定值。
+        self._configured_interval = timedelta(seconds=_configured)
+        self._offline_interval = timedelta(
+            seconds=max(OFFLINE_BACKOFF_SECONDS, _configured))
         self.client = client
         self.li_api = li_api
         self.vehicles: list[dict] = []
@@ -184,6 +235,12 @@ class LiCarCoordinator(DataUpdateCoordinator[dict]):
         self._owner_cache: tuple[bool | None, float] | None = None
         # 主 route（当前唯一支持的车；多车时扩展为遍历）
         self._route_id: str = ""
+
+        # ★ 2026-12-08：basics 缓存（deviceId / 车辆角色 / vehicleInfo / 昵称）
+        #   这些是账号与车辆元数据，不会每分钟变 —— 缓存 BASICS_TTL_SECONDS，
+        #   每个轮询周期少一次 HTTP（在线场景请求数直接少一档）。
+        self._basics_last: dict | None = None
+        self._basics_ts: float = 0.0
 
         # ★ 2026-09-24 错误处理（ROADMAP P1）:
         #   连续失败计数 → 分级处理（不打扰 → 告警 → 停止重试）
@@ -261,6 +318,71 @@ class LiCarCoordinator(DataUpdateCoordinator[dict]):
             except Exception:  # noqa: BLE001
                 self._route_id = "default"
         return self._route_id
+
+    def vehicle_online(self) -> bool | None:
+        """当前车辆的在线状态：True / False / None（未探测到）。
+
+        ★ 2026-12-08：给集成内其它定时器（如通知轮询）做降频判断用，
+          避免它们各自去探测一遍。
+        """
+        try:
+            return self._online.get(self._rid())
+        except Exception:  # noqa: BLE001
+            return None
+
+    # ---------- 轮询节流（★ 2026-12-08） ----------
+
+    def _adapt_interval(self, online: bool | None) -> None:
+        """按在线状态调整轮询间隔。
+
+        车辆离线（休眠）时把间隔拉到 ≥ OFFLINE_BACKOFF_SECONDS，避免整夜空转；
+        重新在线后立即恢复用户设定值。只改协调器的 update_interval，
+        不改 entry.options —— 用户在选项里看到的始终是自己选的那个值。
+        """
+        target = (self._configured_interval if online is not False
+                  else self._offline_interval)
+        cur = self.update_interval
+        if cur is not None and abs((cur - target).total_seconds()) < 1:
+            return
+        self.update_interval = target
+        _LOGGER.debug(
+            "轮询间隔切换 → %ss（online=%s，设定值 %ss）",
+            int(target.total_seconds()), online,
+            int(self._configured_interval.total_seconds()))
+
+    #: 三档路径列表缓存 —— signals.py 是静态表，没必要每轮重扫 200+ 条。
+    _paths_cache: tuple[list[str], list[str], list[str]] | None = None
+
+    @classmethod
+    def _paths_by_freq(cls) -> tuple[list[str], list[str], list[str]]:
+        """返回 (high, mid, low) 三档 VSS 路径（首次调用后缓存）。"""
+        if cls._paths_cache is None:
+            from .signals import Freq, by_freq
+
+            cls._paths_cache = (
+                [sp.path for sp in by_freq(Freq.HIGH)],
+                [sp.path for sp in by_freq(Freq.MID)],
+                [sp.path for sp in by_freq(Freq.LOW)],
+            )
+        hi, mid, lo = cls._paths_cache
+        return list(hi), list(mid), list(lo)
+
+    #: 兜底路径缓存（signals.py 没声明、但 VSS_PATHS 里有的）
+    _fallback_cache: list[str] | None = None
+
+    @classmethod
+    def _fallback_paths(cls) -> list[str]:
+        """signals.py 里没有、但 VSS_PATHS 里有的路径（首次调用后缓存）。
+
+        ★ 2026-12-08：原来每轮都重新 `set(hi)|set(mid)|set(lo)` 再遍历
+          VSS_PATHS 200+ 项 —— 纯重复劳动，signals/VSS_PATHS 都是静态表。
+        """
+        if cls._fallback_cache is None:
+            hi, mid, lo = cls._paths_cache or ([], [], [])
+            covered = set(hi) | set(mid) | set(lo)
+            cls._fallback_cache = [p for p in VSS_PATHS.values()
+                                   if p not in covered]
+        return list(cls._fallback_cache)
 
     def _is_owner_account_sync(self) -> bool | None:
         """同步判定车主角色（内部走 HTTP，只能在 executor 线程调用）。"""
@@ -605,7 +727,13 @@ class LiCarCoordinator(DataUpdateCoordinator[dict]):
             _last5 = self._task_ts.get(_rid5, 0.0)
             # ★ 2026-10-09：非车主账号直接跳过（服务端按角色限制任务大师）
             #   不跳过的话会「服务端拒绝 → 60s 重试」无限循环刷屏，用户无法解决
-            if await self._owner_only_skip(_rid5):
+            # ★ 2026-12-08：任务大师可以在选项里关掉（enable_task_master）。
+            #   关掉后这里一步都不走 —— 不发请求、不做角色判定；
+            #   只把原因挂到属性上（免得看起来像"任务列表坏了"）。
+            if not self._task_master_enabled:
+                _tasks = []
+                self._task_error[_rid5] = _TASK_DISABLED_NOTICE
+            elif await self._owner_only_skip(_rid5):
                 _tasks = self._task_cache.get(_rid5) or []
             elif (self._task_permanent.get(_rid5)   # ★ 2026-10-18 永久失败不再重试
                   or (_now5 - _last5) > TASK_POLL_INTERVAL_SECONDS
@@ -664,9 +792,35 @@ class LiCarCoordinator(DataUpdateCoordinator[dict]):
             except Exception:  # noqa: BLE001
                 pass
 
+        # ★ 2026-12-08：在线探测与 basics 读取互不依赖 —— 并发发出。
+        #   原来串行：basics 一轮 RTT + 探测一轮 RTT + 完整轮询一轮 RTT = 3 轮；
+        #   并发后 2 轮，单轮刷新墙钟时间约降 1/3（请求数不变，云端压力不变）。
+        _online_fut = (asyncio.ensure_future(self._async_online())
+                       if self.li_api is not None else None)
+        # ★ 2026-12-08：basics 走 TTL 缓存（元数据 10 分钟变一次足够）。
+        #   在线状态不再依赖 basics —— 用在线探测结果回填 vehicle_status，
+        #   所以缓存 basics 不会让「在线状态」实体变旧。
+        import time as _t0
+        _need_basics = (
+            self.li_api is None                       # 无密码登录：这是唯一数据源
+            or self._basics_last is None
+            or (_t0.time() - self._basics_ts) > BASICS_TTL_SECONDS
+        )
         try:
-            data = await self.client.update()
+            if _need_basics:
+                data = await self.client.update()
+                if isinstance(data.get("basics"), dict):
+                    self._basics_last = data["basics"]
+                    self._basics_ts = _t0.time()
+                else:
+                    # 实测部分账号 basics 返回 null → 下一轮立刻重试，别等 10 分钟
+                    self._basics_ts = 0.0
+            else:
+                data = {"vehicles": [], "basics": self._basics_last}
+            online = await _online_fut if _online_fut is not None else None
         except Exception as err:  # noqa: BLE001
+            if _online_fut is not None and not _online_fut.done():
+                _online_fut.cancel()      # 避免 "coroutine was never awaited"
             _fail_if_credential(err)
             # ★ 2026-09-24 分级错误处理：
             #   ①②次失败 → 静默重试（网络抖动很常见）
@@ -695,9 +849,15 @@ class LiCarCoordinator(DataUpdateCoordinator[dict]):
         self._last_error = ""
 
         if self.li_api is not None:
-            # ① 在线探测
-            online = await self._async_online()
+            # ① 在线探测（已在上面与 basics 并发完成）
             self._online[self._rid()] = online
+            # ★ 2026-12-08：basics 现在有 TTL 缓存，它里面的 vehicleStatus 可能
+            #   已经过时；用【本轮刚探测到】的在线结果回填，保证「在线状态」实体
+            #   与轮询决策一致（也顺带覆盖 basics 返回 null 的账号）。
+            if online is not None:
+                data["vehicle_status"] = 1 if online else 0
+            # ★ 2026-12-08：离线就退避（车睡着时不再按 60s 空转）
+            self._adapt_interval(online)
             if online is False:
                 # ② 离线 → 保留上一帧，不发起完整轮询
                 prev = (self.data or {}).get("vss") if self.data else None
@@ -739,17 +899,14 @@ class LiCarCoordinator(DataUpdateCoordinator[dict]):
             #
             #   等价性：gen_signals.py 已用同样的前缀规则生成 freq，
             #          所以分组结果应与旧逻辑一致（见 tests/test_signals.py）。
-            from .signals import Freq, by_freq
-            hi_paths = [sp.path for sp in by_freq(Freq.HIGH)]
-            mid_paths = [sp.path for sp in by_freq(Freq.MID)]
-            lo_paths = [sp.path for sp in by_freq(Freq.LOW)]
+            # ★ 2026-12-08：三档路径只在首次计算（signals 是静态表），
+            #   原来每轮都要重扫 200+ 条 spec —— 纯浪费。
+            hi_paths, mid_paths, lo_paths = self._paths_by_freq()
 
             # 兜底：signals.py 里没有、但 VSS_PATHS 里有的路径
             #   （避免新增路径时被漏掉）
-            _covered = set(hi_paths) | set(mid_paths) | set(lo_paths)
-            for _k, _p in VSS_PATHS.items():
-                if _p not in _covered:
-                    hi_paths.append(_p)
+            # ★ 2026-12-08：列表只算一次（见 _fallback_paths）
+            hi_paths.extend(self._fallback_paths())
 
             try:
                 # 高频：每轮都拉
@@ -842,6 +999,10 @@ class LiCarCoordinator(DataUpdateCoordinator[dict]):
                 #   本批至少要拿到一些数据才计数；整批为空视为车辆离线/休眠。
                 _got = len(data["vss"])
                 if _got >= 5:          # 本批整体健康
+                    # ★ 2026-12-08：阈值按【时长】换算，避免默认间隔改了以后
+                    #   判死窗口跟着缩水（原来写死 30 轮，60s 档只有 30 分钟）
+                    _need_absent = _absent_threshold_polls(
+                        int(self._configured_interval.total_seconds()))
                     for _k in VSS_PATHS:
                         if _k in data["vss"]:
                             self._absent_count.pop(_k, None)
@@ -852,7 +1013,7 @@ class LiCarCoordinator(DataUpdateCoordinator[dict]):
                                 continue
                             _n = self._absent_count.get(_k, 0) + 1
                             self._absent_count[_k] = _n
-                            if _n >= ABSENT_POLLS_TO_UNSUPPORTED:
+                            if _n >= _need_absent:
                                 if _k not in self._unsupported:
                                     _LOGGER.info(
                                         "信号 %s 连续 %d 轮未在响应中出现，"

@@ -174,7 +174,9 @@ async def async_get_config_entry_diagnostics(
             "state": str(entry.state),
             "data_keys": sorted(entry.data.keys()),      # ★ 只列键名
             "options": dict(entry.options or {}),
-            "unique_id": entry.unique_id,
+            # ★ 2026-12-08：unique_id 目前就是完整手机号，诊断文件要发给别人看，
+            #   这里改成只留后 4 位（和下面的 phone_tail 一致）。
+            "unique_id": _mask_phone(entry.unique_id),
         },
         "account": {
             "phone_tail": _mask_phone(entry.data.get("phone")),

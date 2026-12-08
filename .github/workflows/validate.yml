@@ -9,6 +9,7 @@ name: Validate
 #   3. Python 语法   —— py_compile 全量
 #   4. 敏感信息扫描  —— 防止个人数据误提交
 #   5. JSON 有效性   —— manifest/strings/translations
+#   6. 单元测试      —— pytest（2026-12-08 接入，先非阻塞）
 # ═══════════════════════════════════════════════════════════════════════════
 
 on:
@@ -19,6 +20,38 @@ on:
   workflow_dispatch:
 
 jobs:
+  # ── 单元测试（非阻塞，先观察一轮）─────────────────────────────────────
+  #
+  # ★ 2026-12-08 新增：仓库有 118 个测试文件，此前 CI 一个都没跑 —— 只有
+  #   本地手动执行。这里接进来，但先设 continue-on-error：失败会在 PR 上
+  #   显示为「允许失败」，不会卡住合并。跑稳一两周后删掉这一行即可变门禁。
+  #
+  # 为什么只跑一部分：下面 8 个文件依赖完整 HA 运行时
+  # （homeassistant / cryptography / git 可执行文件），体积大、版本敏感，
+  # 不适合塞进每个 PR 的 CI；其余用例是静态契约与纯单元测试，几秒跑完。
+  tests:
+    name: pytest
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: 安装依赖
+        run: python -m pip install --quiet pytest pyyaml
+      - name: 运行测试
+        run: |
+          python -m pytest tests -q \
+            --ignore=tests/test_pr_guard.py \
+            --ignore=tests/test_car_image_static.py \
+            --ignore=tests/test_charge_readonly.py \
+            --ignore=tests/test_key_suite.py \
+            --ignore=tests/test_no_real_data_leak.py \
+            --ignore=tests/test_reauth_on_credential_loss.py \
+            --ignore=tests/test_sentinel_videos.py \
+            --ignore=tests/test_session_cookie_reuse.py
+
   # ── HA 官方结构校验 ────────────────────────────────────────────────────
   hassfest:
     name: hassfest

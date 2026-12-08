@@ -2,19 +2,22 @@
   "domain": "lixiang_auto",
   "name": "Li Auto",
   "codeowners": [
-    "@C3H3-AI"
+    "@shinnaluo"
   ],
   "config_flow": true,
   "dependencies": [
     "http"
   ],
-  "documentation": "https://github.com/C3H3-AI/ha-lixiang",
+  "after_dependencies": [
+    "frontend"
+  ],
+  "documentation": "https://github.com/shinnaluo/ha-lixiang",
   "integration_type": "hub",
   "iot_class": "cloud_polling",
-  "issue_tracker": "https://github.com/C3H3-AI/ha-lixiang/issues",
+  "issue_tracker": "https://github.com/shinnaluo/ha-lixiang/issues",
   "loggers": [
-    "lixiang_auto"
+    "custom_components.lixiang_auto"
   ],
   "requirements": [],
-  "version": "1.7.2"
+  "version": "1.7.8"
 }

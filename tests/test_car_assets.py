@@ -108,7 +108,8 @@ class TestWiring:
     def test_version_view_registered(self):
         src = INIT.read_text(encoding="utf-8")
         assert 'url = "/lixiang_auto/asset-version.js"' in src
-        assert "LiXiangAssetVersionView())" in src, "版本视图未注册"
+        # ★ 2026-12-08：视图改为统一在 async_setup 里注册（注册一次，不随重载重复）
+        assert "LiXiangAssetVersionView()," in src, "版本视图未进入注册清单"
         assert "_integration_version()" in src
 
     def test_version_reads_manifest(self):

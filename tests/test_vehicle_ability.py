@@ -253,11 +253,14 @@ class TestDumpServiceContract:
         assert "async_register(DOMAIN, SERVICE_DUMP_ABILITY" in s
 
     def test_service_in_cleanup(self):
-        """卸载时要一并移除。"""
+        """卸载时要一并移除（★ 2026-12-08：改为统一的 _ALL_SERVICES 清单）。"""
         s = self._src("__init__.py")
-        m = [ln for ln in s.split("\n") if "for svc in (SERVICE_REFRESH" in ln]
-        assert m, "未找到服务清理列表"
-        assert "SERVICE_DUMP_ABILITY" in m[0]
+        assert "_ALL_SERVICES" in s, "缺少统一的服务清单"
+        m = [ln for ln in s.split("\n") if "for svc in _ALL_SERVICES" in ln]
+        assert m, "卸载时没有遍历 _ALL_SERVICES 清理服务"
+        i = s.index("_ALL_SERVICES: tuple[str, ...] = (")
+        blk = s[i:i + 900]
+        assert "SERVICE_DUMP_ABILITY" in blk, "_ALL_SERVICES 漏了 dump_ability"
 
     def test_services_yaml_has_entry(self):
         s = self._src("services.yaml")

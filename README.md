@@ -2,6 +2,10 @@
 
 理想汽车（Li Auto）Home Assistant 集成 —— 实时车辆状态 + 远程控制。
 
+> 本仓库是 [shinnaluo/ha-lixiang](https://github.com/shinnaluo/ha-lixiang)（自用 fork，
+> 上游：[C3H3-AI/ha-lixiang](https://github.com/C3H3-AI/ha-lixiang)）。集成卡片上的
+> 「文档 / 问题」跳转指向本 fork。
+
 [![Validate](https://github.com/C3H3-AI/ha-lixiang/actions/workflows/validate.yml/badge.svg)](https://github.com/C3H3-AI/ha-lixiang/actions/workflows/validate.yml)
 [![HACS Custom](https://img.shields.io/badge/HACS-Custom-orange.svg)](https://hacs.xyz)
 [![License](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)

@@ -16,8 +16,10 @@ from pathlib import Path
 _REPO = Path(__file__).resolve().parent.parent
 _INTEG = _REPO / "custom_components" / "lixiang_auto"
 
-#: 当前唯一的真实仓库（迁移后）
+#: 允许的 owner：上游（PR 目标）+ 本 fork（自用分支，manifest 当前指向这里）
 EXPECTED_OWNER = "C3H3-AI"
+FORK_OWNER = "shinnaluo"
+ALLOWED_OWNERS = (EXPECTED_OWNER, FORK_OWNER)
 EXPECTED_REPO = "ha-lixiang"
 EXPECTED_FULL = f"{EXPECTED_OWNER}/{EXPECTED_REPO}"
 
@@ -34,24 +36,27 @@ class TestManifestRepositoryUrl:
         """★ documentation 必须是真实仓库（HACS「文档」按钮的跳转目标）。"""
         man = _manifest()
         url = man.get("documentation") or ""
-        assert EXPECTED_FULL in url, (
-            f"documentation 未指向真实仓库: {url}（期望含 {EXPECTED_FULL}）")
+        assert any(f"{o}/{EXPECTED_REPO}" in url for o in ALLOWED_OWNERS), (
+            f"documentation 未指向允许的仓库: {url}"
+            f"（期望含 {' 或 '.join(ALLOWED_OWNERS)}/{EXPECTED_REPO}）")
         assert not any(d in url for d in DEAD_OWNERS), f"documentation 含失效组织名: {url}"
 
     def test_issue_tracker_points_to_real_repo(self):
         """★ issue_tracker 必须可用（HACS「提交 Issue」按钮）。"""
         man = _manifest()
         url = man.get("issue_tracker") or ""
-        assert EXPECTED_FULL in url, f"issue_tracker 未指向真实仓库: {url}"
+        assert any(f"{o}/{EXPECTED_REPO}" in url for o in ALLOWED_OWNERS), (
+            f"issue_tracker 未指向允许的仓库: {url}")
         assert not any(d in url for d in DEAD_OWNERS), f"issue_tracker 含失效组织名: {url}"
 
     def test_codeowner_is_current_owner(self):
-        """codeowners 应为当前组织（否则 HA 会把 issue 指派给不存在的账号）。"""
+        """codeowners 必须是真实存在的账号（否则 HA 会把 issue 指派给不存在的号）。"""
         man = _manifest()
         owners = man.get("codeowners") or []
         assert owners, "codeowners 为空"
         joined = " ".join(owners)
-        assert EXPECTED_OWNER.lstrip("@") in joined, f"codeowners 未含当前 owner: {owners}"
+        assert any(o in joined for o in ALLOWED_OWNERS), (
+            f"codeowners 未含允许的 owner: {owners}")
         assert not any(d in joined for d in DEAD_OWNERS), f"codeowners 含失效组织名: {owners}"
 
     def test_readme_matches_manifest_owner(self):

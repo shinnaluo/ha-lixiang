@@ -418,17 +418,21 @@ class LiCarConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
 
                 if ok:
                     break
-
-            if _i < len(_RETRY_GAPS) - 1:
-                _LOGGER.info(
-                    "设备尚未受信任，%d 秒后重试（第 %d/%d 次）",
-                    _gap, _i + 1, len(_RETRY_GAPS))
-                await _asyncio.sleep(_gap)
+                # ★ 2026-12-08 修：退避必须发生在**循环内**。
+                #   原实现缩进在 for 之外 → 7 次密码登录背靠背打出去
+                #   （正是注释里要避免的 429 成因），而末尾只 sleep 一次；
+                #   且 `_skip_login_probe` 分支下 _i/_gap 未定义 →
+                #   NameError → 配置流程直接「未知错误」。
+                if _i < len(_RETRY_GAPS) - 1:
+                    _LOGGER.info(
+                        "设备尚未受信任，%d 秒后重试（第 %d/%d 次）",
+                        _gap, _i + 1, len(_RETRY_GAPS))
+                    await _asyncio.sleep(_gap)
 
         if not ok:
             _LOGGER.info(
                 "等待 %d 秒后仍未检测到受信任（device_id=%s）",
-                sum(_RETRY_GAPS), device_id[:12])
+                sum(_RETRY_GAPS[:-1]), device_id[:12])
 
         if ok:
             # ★ 设备已受信任 → 完成登录
@@ -1100,10 +1104,18 @@ class LiCarOptionsFlow(config_entries.OptionsFlow):
         from .const import (
             CONF_SCAN_INTERVAL, DEFAULT_SCAN_INTERVAL_SECONDS,
             MAX_SCAN_INTERVAL_SECONDS, MIN_SCAN_INTERVAL_SECONDS,
+            CONF_ENABLE_TASK_MASTER, DEFAULT_ENABLE_TASK_MASTER,
+            CONF_ENABLE_NOTIFY_POLL, DEFAULT_ENABLE_NOTIFY_POLL,
         )
         current = self.config_entry.options.get(
             CONF_SCAN_INTERVAL, DEFAULT_SCAN_INTERVAL_SECONDS)
         cur_ctrl = self.config_entry.options.get("enable_control", True)
+        # ★ 2026-12-08：两个后台轮询开关。默认开（不改变既有行为），
+        #   不用的人关掉即可省掉这部分请求 —— 保存后自动重载条目生效。
+        cur_task = self.config_entry.options.get(
+            CONF_ENABLE_TASK_MASTER, DEFAULT_ENABLE_TASK_MASTER)
+        cur_notify = self.config_entry.options.get(
+            CONF_ENABLE_NOTIFY_POLL, DEFAULT_ENABLE_NOTIFY_POLL)
         return self.async_show_form(
             step_id="init",
             data_schema=vol.Schema({
@@ -1112,5 +1124,7 @@ class LiCarOptionsFlow(config_entries.OptionsFlow):
                     vol.All(vol.Coerce(int),
                             vol.Range(min=MIN_SCAN_INTERVAL_SECONDS,
                                       max=MAX_SCAN_INTERVAL_SECONDS)),
+                vol.Required(CONF_ENABLE_TASK_MASTER, default=cur_task): bool,
+                vol.Required(CONF_ENABLE_NOTIFY_POLL, default=cur_notify): bool,
             }),
         )

@@ -55,7 +55,9 @@ class TestRestEndpoint:
     def test_view_exists_and_registered(self):
         s = INIT.read_text(encoding="utf-8")
         assert "class LiXiangTaskDictView" in s
-        assert "register_view(LiXiangTaskDictView" in s
+        # ★ 2026-12-08：视图改为在 async_setup 里一次性注册（不再随条目重载重复注册）
+        assert "LiXiangTaskDictView(hass)" in s
+        assert "register_view(_view)" in s
 
     def test_url_and_shape(self):
         s = INIT.read_text(encoding="utf-8")
@@ -64,12 +66,18 @@ class TestRestEndpoint:
         assert '"ok": True' in s and '"ok": False' in s
 
     def test_registration_after_coordinator_creation(self):
-        """★ 注册必须在 coordinator 创建之后 —— 否则引用不存在的变量 → 404。"""
+        """★ 视图不得在注册时抓住 coordinator。
+
+        原实现是 `register_view(LiXiangTaskDictView(hass, coordinator))`，
+        并且要求注册发生在 coordinator 创建之后。2026-12-08 改为：
+        视图注册一次、请求时按 hass.data 现查 —— 这样重载后不会返回旧实例
+        的数据，也不再依赖注册顺序（当初那个 NameError/404 的坑同理不会复现）。
+        """
         s = INIT.read_text(encoding="utf-8")
-        i_coord = s.index("coordinator = LiCarCoordinator(")
-        i_reg = s.index("register_view(LiXiangTaskDictView")
-        assert i_reg > i_coord, (
-            "view 注册早于 coordinator 创建 → 运行期 NameError/404（本轮踩过）")
+        i = s.index("class LiXiangTaskDictView")
+        blk = s[i:i + 2600]
+        assert "_active_entry_data" in blk, "视图必须按 hass.data 现查 coordinator"
+        assert "self._coordinator" not in blk, "视图不能缓存 coordinator 实例"
 
     def test_failure_returns_reason(self):
         """取不到时给**原因**（前端要能区分'没字典'与'别的问题'）。"""

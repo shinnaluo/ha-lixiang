@@ -68,53 +68,14 @@ def route_id_of(entry: Any = None, config_entry: Any = None) -> str:
     return "default"
 
 
-def device_info_for(entry: Any, vin: str, model: str = "理想汽车") -> dict:
-    """车辆设备的 device_info（可被各平台直接用作 _attr_device_info）。
-
-    ★ identifiers 用 route_id 而非 VIN 明文：
-      与 unique_id 保持同一主键，VIN 修正时不会重建设备。
-    """
-    rid = route_id_of_vin(vin)
-    return {
-        "identifiers": {(DOMAIN, rid)},
-        "manufacturer": "理想汽车",
-        "model": model,
-        "name": _device_name(model, vin),
-        "serial_number": vin or None,
-    }
-
-
-def account_device_info(entry: Any) -> dict:
-    """账号级虚拟设备的 device_info（车辆设备 via_device 指向它）。"""
-    data = getattr(entry, "data", None) or {}
-    phone = str(data.get("phone") or "")
-    tail = phone[-4:] if len(phone) >= 4 else ""
-    return {
-        "identifiers": {(DOMAIN, f"account_{tail or 'default'}")},
-        "manufacturer": "理想汽车",
-        "model": "理想账号",
-        "name": f"理想账号 ****{tail}" if tail else "理想账号",
-        "entry_type": "service",
-    }
-
-
 def control_enabled(entry: Any) -> bool:
     """是否允许车控（enable_control 选项，默认开启）。"""
     opts = getattr(entry, "options", None) or {}
     return bool(opts.get("enable_control", True))
 
 
-def _device_name(model: str, vin: str) -> str:
-    """设备显示名：车型 + VIN 后 4 位（无 VIN 时只用车型）。"""
-    if vin:
-        return f"{model} {vin[-4:]}"
-    return model
-
-
 __all__ = [
     "route_id_of",
     "route_id_of_vin",
-    "device_info_for",
-    "account_device_info",
     "control_enabled",
 ]

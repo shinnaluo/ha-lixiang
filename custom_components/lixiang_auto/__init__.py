@@ -48,6 +48,7 @@ from .const import (
     LOGGER_NAME,
 )
 from .coordinator import LiCarCoordinator
+from .service_schemas import SERVICE_SCHEMAS
 from .signer import LiCarSigner
 
 # ★ 2026-10-09：服务端按【账号角色】限制的功能（实测：家人账号拿不到）
@@ -174,12 +175,150 @@ CONFIG_SCHEMA = cv.config_entry_only_config_schema(DOMAIN)
 
 _LOGGER = logging.getLogger(LOGGER_NAME)
 
+#: 本集成注册的全部服务 —— 卸载时逐个清理，避免残留成"僵尸服务"。
+_ALL_SERVICES: tuple[str, ...] = (
+    SERVICE_REFRESH,
+    SERVICE_WAKEUP,
+    SERVICE_DUMP_ABILITY,
+    SERVICE_PROBE_SEND_CMD,
+    SERVICE_DUMP_REALTIME_STATE,
+    SERVICE_GET_TRAVEL,
+    SERVICE_GET_CHARGE,
+    SERVICE_GET_SVM_PHOTO,
+    SERVICE_GET_SENTINEL_VIDEOS,
+    SERVICE_GET_FILE_URLS,
+    SERVICE_CREATE_TASK,
+    SERVICE_GET_TASKS,
+    SERVICE_UPDATE_TASK,
+    SERVICE_DELETE_TASK,
+)
+
+
+def _inject_frontend_js(hass: HomeAssistant, cards_dir) -> None:
+    """把卡片脚本注入 HA 前端（index.html）。
+
+    ★ 2026-12-08：从 ``_async_register_frontend`` 拆出来单独一个幂等函数：
+      静态路径与视图一旦注册就无法注销，但 ``add_extra_js_url`` 是可以摘的
+      （卸载/删除集成时摘掉，避免 index 里挂一个 404 的 <script>）。
+      拆开后，删除集成再重新添加时，这里会把脚本重新注入，
+      不需要为此重启 HA。
+    """
+    if hass.data.get("lixiang_auto__extra_js"):
+        return
+    try:
+        _frontend_ready = "frontend" in hass.config.components
+        if not _frontend_ready:
+            return
+        from homeassistant.components.frontend import add_extra_js_url
+
+        # ★ 2026-10-14：优先注入**单文件版**（scripts/build-cards.mjs 生成）
+        #   —— 1 个资源即含全部卡片，没有相对路径依赖（车主："不能合成一个？"）。
+        #   单文件不存在时（老部署）回退为逐个模块注入。
+        _bundle = cards_dir / "lixiang-cards" / "lixiang-all.js"
+        # ★ 2026-10-14：必须带 cache-buster。
+        #   HA 的静态文件只给 Etag/Last-Modified、**没有 Cache-Control**，
+        #   浏览器会走启发式缓存（甚至不校验），升级后用户仍拿到旧模块 ——
+        #   车主的"我看到的没变化"就是这个原因（服务端已经是新文件）。
+        #   用文件 mtime 当令牌：每次部署 URL 都变 → 必然重新拉取。
+        try:
+            _tok = str(int(_bundle.stat().st_mtime))
+        except OSError:
+            _tok = "0"
+        _names = [_bundle.name] if _bundle.is_file() else list(_CARD_MODULES)
+        _urls = [f"/lixiang_auto/lixiang-cards/{n}?v={_tok}" for n in _names]
+        for _url in _urls:
+            add_extra_js_url(hass, _url)
+        # 记下来，卸载时好摘掉（否则残留一个 404 的 <script>）
+        hass.data["lixiang_auto__extra_js"] = tuple(_urls)
+        _LOGGER.debug("已自动注入前端卡片资源 %d 个（%s）",
+                      len(_urls), "单文件" if _bundle.is_file() else "多文件")
+    except Exception as _ferr:  # noqa: BLE001
+        _LOGGER.debug("自动注入前端资源失败（用户可手工注册）: %s", _ferr)
+
+
+async def _async_register_frontend(hass: HomeAssistant) -> None:
+    """注册前端卡片静态资源 / 车模图目录 / 只读视图（整个进程只做一次）。
+
+    ★ 2026-12-08：这段原来写在 ``async_setup_entry`` 里 —— 每加一个条目、
+      每次重载都会把静态路径与视图再注册一遍（HA 既不去重也不提供注销），
+      路由表随重载次数增长，旧视图还会一直持有旧 coordinator。
+      现在移到 ``async_setup`` + 一次性守卫；视图也不再捕获 coordinator，
+      改为请求时按 ``hass.data`` 现查（见 ``_active_entry_data``）。
+    """
+    if hass.data.get("lixiang_auto__frontend_ready"):
+        return
+    hass.data["lixiang_auto__frontend_ready"] = True
+    try:
+        from pathlib import Path as _Path
+
+        from homeassistant.components.http import StaticPathConfig
+
+        _cards_dir = _Path(__file__).parent / "www"
+        if _cards_dir.is_dir():
+            await hass.http.async_register_static_paths([
+                StaticPathConfig("/lixiang_auto", str(_cards_dir), False),
+            ])
+            _LOGGER.debug("已注册前端卡片静态路径: /lixiang_auto → %s", _cards_dir)
+
+            # ★ 2026-10-14：**自动注入前端卡片资源**，用户无需手工注册 Lovelace 资源。
+            #
+            # 背景：HACS 不会替自定义集成注册前端资源，用户必须自己到
+            # 「设置 → 仪表盘 → 资源」里逐条添加；漏加就只显示第一个界面、
+            # 其余页面点不动（车主反馈"其他用户只能用第一个界面"）。
+            # 这里用 HA 官方 frontend.add_extra_js_url 注入：
+            #   · 只注入「总卡片外壳」——它内部按需 import 全部子页面，
+            #     所以一个资源即可覆盖 13 个页面（已实测：单资源 → 13/13 加载成功）
+            #   · 另注入「车辆总览卡」（独立单卡，用户可能单独使用）
+            # 手工注册过也没关系：HA 对重复 URL 去重，卡片列表也做了去重。
+            _inject_frontend_js(hass, _cards_dir)
+
+            # ★ 2026-10-12：官方静态车模图缓存目录（按需下载，见 car_image.py）。
+            #   挂在 /lixiang_car 下，卡片直接 <img src="/lixiang_car/…"> 引用。
+            try:
+                from .car_image import CarImageManager as _CIM
+
+                _car_dir = _Path(hass.config.config_dir) / "lixiang-car"
+                _mgr = _CIM(hass, _car_dir)
+                hass.data["lixiang_auto__car_image"] = _mgr
+                # ★ 2026-10-16 修（车主："车辆图片经常显示不出来，有时候显示了过会儿又没了"）：
+                #   ① 原来只在目录已存在时才注册 → 首次安装/清缓存后目录还没建，
+                #      `/lixiang_car/...` 会 404 **直到下次 HA 重启**（时有时无的根因之一）。
+                #      改为先建目录、**无条件注册**。
+                #   ② `cache_headers=True` → 静态图按 URL（含车型+色码）长缓存，命中后秒出。
+                try:
+                    _car_dir.mkdir(parents=True, exist_ok=True)
+                except Exception:  # noqa: BLE001
+                    pass
+                await hass.http.async_register_static_paths([
+                    StaticPathConfig("/lixiang_car", str(_car_dir), True),
+                ])
+                _LOGGER.debug("已注册车模图静态路径: /lixiang_car → %s（长缓存）", _car_dir)
+            except Exception as _cerr:  # noqa: BLE001
+                _LOGGER.debug("注册车模图静态路径失败（首页将无车模图）: %s", _cerr)
+
+        # ★ 资源版本号（cache-buster）+ 两个只读数据视图：注册一次即可。
+        for _view in (
+            LiXiangAssetVersionView(),
+            LiXiangTaskDictView(hass),
+            LiXiangCarImageView(hass),
+        ):
+            try:
+                hass.http.register_view(_view)
+            except Exception as _verr:  # noqa: BLE001
+                _LOGGER.debug("注册视图 %s 失败: %s",
+                              getattr(_view, "name", _view), _verr)
+        _LOGGER.debug("已注册只读视图: asset-version / task-dict / car-image")
+    except Exception as err:  # noqa: BLE001
+        _LOGGER.warning("注册前端卡片静态路径失败（不影响集成功能）: %s", err)
+
 
 async def async_setup(hass: HomeAssistant, config: dict) -> bool:
     """集成加载时执行（早于 config_entry）。
 
     ★ 在这里注册登录辅助页面 —— 因为用户【还没有配置条目】时
       就可能需要访问 /lixiang-login（首次登录场景）。
+    ★ 前端静态资源与只读视图也在这里注册（整进程一次），
+      不再随条目 setup/reload 重复注册。
     """
     hass.data.setdefault(DOMAIN, {})
     try:
@@ -187,20 +326,36 @@ async def async_setup(hass: HomeAssistant, config: dict) -> bool:
         await async_register_login_views(hass)
     except Exception as err:  # noqa: BLE001
         _LOGGER.warning("注册登录辅助页面失败: %s", err)
+    try:
+        await _async_register_frontend(hass)
+    except Exception as err:  # noqa: BLE001
+        _LOGGER.warning("注册前端资源失败: %s", err)
     return True
 
 
+_VERSION_CACHE: str | None = None
+
+
 def _integration_version() -> str:
-    """集成版本号（读 manifest.json）—— 给前端资源做 cache-buster。"""
+    """集成版本号（读 manifest.json）—— 给前端资源做 cache-buster。
+
+    ★ 2026-12-08：结果缓存。此函数被 /asset-version.js 每次请求调用，
+      原来每次都同步读一遍 manifest（事件循环里的文件 IO）。
+      版本号在一次运行期不会变，读一次即可。
+    """
+    global _VERSION_CACHE
+    if _VERSION_CACHE is not None:
+        return _VERSION_CACHE
     try:
         from pathlib import Path as _P  # noqa: PLC0415
 
         import json as _json  # noqa: PLC0415
 
         m = _json.loads((_P(__file__).parent / "manifest.json").read_text(encoding="utf-8"))
-        return str(m.get("version") or "0")
+        _VERSION_CACHE = str(m.get("version") or "0")
     except Exception:  # noqa: BLE001
-        return "0"
+        _VERSION_CACHE = "0"
+    return _VERSION_CACHE
 
 
 class LiXiangAssetVersionView(HomeAssistantView):
@@ -222,6 +377,19 @@ class LiXiangAssetVersionView(HomeAssistantView):
 
 
 
+def _active_entry_data(hass: HomeAssistant) -> dict:
+    """当前生效条目的运行时数据（coordinator / li_api / features…）。
+
+    ★ 2026-12-08：视图不再在注册时抓住某一次的 coordinator —— 那样一旦
+      重载条目，路由表里旧视图仍持有旧对象（aiohttp 先注册先匹配），
+      接口就会一直返回上一份数据。改为每次请求时按 hass.data 现查。
+    """
+    for _d in (hass.data.get(DOMAIN) or {}).values():
+        if isinstance(_d, dict) and _d.get("coordinator") is not None:
+            return _d
+    return {}
+
+
 class LiXiangTaskDictView(HomeAssistantView):
     """把任务条件/动作字典暴露给前端卡片。
 
@@ -237,7 +405,6 @@ class LiXiangTaskDictView(HomeAssistantView):
 
     def __init__(self, hass: HomeAssistant, coordinator=None) -> None:
         self.hass = hass
-        self._coordinator = coordinator
 
     async def get(self, request: web.Request) -> web.Response:
         """返回字典；未获取到时给 ok=false + 原因（前端据此回退，不显示空表单）。"""
@@ -245,7 +412,7 @@ class LiXiangTaskDictView(HomeAssistantView):
             from . import task_dict as _td
         except Exception as err:  # noqa: BLE001
             return web.json_response({"ok": False, "error": f"模块不可用：{err}"[:160]})
-        coord = self._coordinator
+        coord = _active_entry_data(self.hass).get("coordinator")
         data = getattr(coord, "task_dict", None) if coord else None
         if not data:
             err = (getattr(coord, "task_dict_error", "") if coord else "") \
@@ -313,8 +480,6 @@ class LiXiangCarImageView(HomeAssistantView):
 
     def __init__(self, hass: HomeAssistant, coordinator=None, li_api=None) -> None:
         self.hass = hass
-        self._coordinator = coordinator
-        self._li_api = li_api
 
     async def get(self, request: web.Request) -> web.Response:
         try:
@@ -324,7 +489,9 @@ class LiXiangCarImageView(HomeAssistantView):
         mgr: _ci.CarImageManager | None = self.hass.data.get("lixiang_auto__car_image")
         if mgr is None:
             return web.json_response({"ok": False, "error": "车模图管理器未就绪"})
-        model_id, color = await _car_identity(self.hass, self._coordinator, self._li_api)
+        _d = _active_entry_data(self.hass)
+        model_id, color = await _car_identity(
+            self.hass, _d.get("coordinator"), _d.get("li_api"))
         if not model_id:
             return web.json_response({"ok": False, "error": "未取到车型信息"})
         out: dict[str, Any] = {"ok": True, "model_id": model_id, "color_code": color}
@@ -399,98 +566,19 @@ async def _async_enable_ui_required_entities(hass: HomeAssistant) -> int:
 
 
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
-    # ★ 前端卡片静态资源（7 个自定义卡片随集成发布）
-    #   URL: /lixiang_auto/lixiang-cards/<name>.js
-    #   放在 entry 开头：只注册一次，且卡片不可用不应影响集成
+    """从配置条目设置理想汽车集成。"""
     # ★ 2026-10-12：启用前端页面需要的诊断类实体（老版本注册时被禁用，
     #   导致二级页面拿不到数据）。只动集成自己禁用的，不动用户禁用的。
+    # ★ 2026-12-08：前端静态资源/只读视图已移到 async_setup 只注册一次。
     await _async_enable_ui_required_entities(hass)
+    # ★ 2026-12-08：卡片脚本注入是幂等的（已注入就跳过）；
+    #   放在这里是为了「删除集成 → 不重启再添加」时能重新注入。
     try:
-        from pathlib import Path as _Path
+        from pathlib import Path as _P2
 
-        from homeassistant.components.http import StaticPathConfig
-
-        _cards_dir = _Path(__file__).parent / "www"
-        if _cards_dir.is_dir():
-            await hass.http.async_register_static_paths([
-                StaticPathConfig("/lixiang_auto", str(_cards_dir), False),
-            ])
-            _LOGGER.debug("已注册前端卡片静态路径: /lixiang_auto → %s", _cards_dir)
-
-            # ★ 2026-10-14：**自动注入前端卡片资源**，用户无需手工注册 Lovelace 资源。
-            #
-            # 背景：HACS 不会替自定义集成注册前端资源，用户必须自己到
-            # 「设置 → 仪表盘 → 资源」里逐条添加；漏加就只显示第一个界面、
-            # 其余页面点不动（车主反馈"其他用户只能用第一个界面"）。
-            # 这里用 HA 官方 frontend.add_extra_js_url 注入：
-            #   · 只注入「总卡片外壳」——它内部按需 import 全部子页面，
-            #     所以一个资源即可覆盖 13 个页面（已实测：单资源 → 13/13 加载成功）
-            #   · 另注入「车辆总览卡」（独立单卡，用户可能单独使用）
-            # 手工注册过也没关系：HA 对重复 URL 去重，卡片列表也做了去重。
-            try:
-                if "frontend" in hass.config.components:
-                    from homeassistant.components.frontend import add_extra_js_url
-
-                    # ★ 2026-10-14：优先注入**单文件版**（scripts/build-cards.mjs 生成）
-                    #   —— 1 个资源即含全部卡片，没有相对路径依赖（车主："不能合成一个？"）。
-                    #   单文件不存在时（老部署）回退为逐个模块注入。
-                    _bundle = _cards_dir / "lixiang-cards" / "lixiang-all.js"
-                    # ★ 2026-10-14：必须带 cache-buster。
-                    #   HA 的静态文件只给 Etag/Last-Modified、**没有 Cache-Control**，
-                    #   浏览器会走启发式缓存（甚至不校验），升级后用户仍拿到旧模块 ——
-                    #   车主的"我看到的没变化"就是这个原因（服务端已经是新文件）。
-                    #   用文件 mtime 当令牌：每次部署 URL 都变 → 必然重新拉取。
-                    try:
-                        _tok = str(int(_bundle.stat().st_mtime))
-                    except OSError:
-                        _tok = "0"
-                    _names = (
-                        [_bundle.name] if _bundle.is_file() else list(_CARD_MODULES)
-                    )
-                    _urls = [
-                        f"/lixiang_auto/lixiang-cards/{n}?v={_tok}" for n in _names
-                    ]
-                    for _url in _urls:
-                        add_extra_js_url(hass, _url)
-                    _LOGGER.debug("已自动注入前端卡片资源 %d 个（%s）",
-                                  len(_urls), "单文件" if _bundle.is_file() else "多文件")
-            except Exception as _ferr:  # noqa: BLE001
-                _LOGGER.debug("自动注入前端资源失败（用户可手工注册）: %s", _ferr)
-
-            # ★ 2026-10-12：官方静态车模图缓存目录（按需下载，见 car_image.py）。
-            #   挂在 /lixiang_car 下，卡片直接 <img src="/lixiang_car/…"> 引用。
-            try:
-                from .car_image import CarImageManager as _CIM
-
-                _car_dir = _Path(hass.config.config_dir) / "lixiang-car"
-                _mgr = _CIM(hass, _car_dir)
-                hass.data["lixiang_auto__car_image"] = _mgr
-                # ★ 2026-10-16 修（车主："车辆图片经常显示不出来，有时候显示了过会儿又没了"）：
-                #   ① 原来只在目录已存在时才注册 → 首次安装/清缓存后目录还没建，
-                #      `/lixiang_car/...` 会 404 **直到下次 HA 重启**（时有时无的根因之一）。
-                #      改为先建目录、**无条件注册**。
-                #   ② `cache_headers=False` → 响应不带缓存头（实测只有 ETag/Last-Modified），
-                #      手机每次渲染都要重拉 224KB 大图，网络一抖就"显示不出来"。
-                #      改为 True：静态图按 URL（含车型+色码）长缓存，命中后秒出。
-                try:
-                    _car_dir.mkdir(parents=True, exist_ok=True)
-                except Exception:  # noqa: BLE001
-                    pass
-                await hass.http.async_register_static_paths([
-                    StaticPathConfig("/lixiang_car", str(_car_dir), True),
-                ])
-                _LOGGER.debug("已注册车模图静态路径: /lixiang_car → %s（长缓存）", _car_dir)
-            except Exception as _cerr:  # noqa: BLE001
-                _LOGGER.debug("注册车模图静态路径失败（首页将无车模图）: %s", _cerr)
-            # ★ 资源版本号（cache-buster）：卡片据此给静态资源加 ?v=
-            try:
-                hass.http.register_view(LiXiangAssetVersionView())
-            except Exception as _verr:  # noqa: BLE001
-                _LOGGER.debug("注册资源版本视图失败（卡片缓存可能不刷新）: %s", _verr)
-    except Exception as err:  # noqa: BLE001
-        _LOGGER.warning("注册前端卡片静态路径失败（不影响集成功能）: %s", err)
-
-    """从配置条目设置理想汽车集成."""
+        _inject_frontend_js(hass, _P2(__file__).parent / "www")
+    except Exception:  # noqa: BLE001
+        _LOGGER.debug("注入前端卡片资源失败（可忽略）")
     hass.data.setdefault(DOMAIN, {})
 
     session = aiohttp_client.async_get_clientsession(hass)
@@ -592,22 +680,27 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
     # 首次刷新（验证凭据）
     await coordinator.async_config_entry_first_refresh()
+    # ★ 2026-12-08：选项变化（轮询间隔 / 车控开关）后自动重载条目生效。
+    #   注意：本集成会因 token 轮换回写 entry.data，那也会触发 update listener
+    #   —— 所以只比较 options，data 变化一律忽略，避免"刷新即重载"的死循环。
+    hass.data.setdefault("lixiang_auto__options", {})[entry.entry_id] = dict(
+        entry.options or {})
+    entry.async_on_unload(entry.add_update_listener(_async_entry_updated))
     # ★ 2026-10-11：加载任务条件/动作字典（读本地 → 立即可用；后台按新鲜度刷新）。
     #   放在 first_refresh 之后：此时 hass/lifecycle 就绪，且不阻塞集成加载
     #   （字典缺失只影响「新建任务」表单，不影响已有任务的展示与开关）。
-    await coordinator.async_load_task_dict()
-    # ★ 任务字典视图：卡片只能访问 hass（拿不到 coordinator）→ 必须经 REST。
-    #   放在这里是因为需要 coordinator 已存在（注册时代码才拿得到它）。
-    try:
-        hass.http.register_view(LiXiangTaskDictView(hass, coordinator))
-    except Exception as _tdverr:  # noqa: BLE001
-        _LOGGER.debug("注册任务字典视图失败（新建任务将回退简表）: %s", _tdverr)
-    # ★ 2026-10-12：车模图视图（车型 + 车漆色码 + 图片直链）
-    try:
-        hass.http.register_view(LiXiangCarImageView(hass, coordinator, li_api))
-        _LOGGER.info("已注册车模图视图 /lixiang_auto/car-image.json")
-    except Exception as _civer:  # noqa: BLE001
-        _LOGGER.warning("注册车模图视图失败（首页将无车模图）: %s", _civer)
+    #
+    #   ★ 2026-12-08 效率：原来这里是 `await async_load_task_dict()` —— 本地没有
+    #     缓存、或缓存过期（默认 24h）时，它会【串行等一次网络往返】才继续，
+    #     等于把「任务字典」这种只服务表单的数据拦在集成加载的必经路径上。
+    #     改为 entry 级后台任务：加载立刻继续，字典拉到后再更新表单数据源。
+    #     （用 async_create_background_task 而不是裸 create_task：
+    #       条目卸载时会被自动取消，不会留下悬空请求。）
+    entry.async_create_background_task(
+        hass, coordinator.async_load_task_dict(), "lixiang_auto task dict")
+    # ★ 2026-12-08：任务字典 / 车模图视图已在 async_setup 注册（整进程一次），
+    #   视图内部按 hass.data 现查 coordinator —— 重载后自动指向新实例，
+    #   不会再出现「路由表里旧视图返回上一份数据」。
 
     # 车型功能探测（VSS 信号探测法; 失败则全部按不支持处理, 不影响只读实体）
     features: dict[str, bool] = {}
@@ -1554,39 +1647,75 @@ def _async_register_services(hass: HomeAssistant) -> None:
                 f"删除任务失败: {next(iter(result.values())).get('error')}")
         return result
 
-    hass.services.async_register(DOMAIN, SERVICE_REFRESH, _handle_refresh)
-    hass.services.async_register(DOMAIN, SERVICE_WAKEUP, _handle_wakeup)
-    hass.services.async_register(DOMAIN, SERVICE_DUMP_ABILITY, _handle_dump_ability)
+    # ★ 2026-12-08：14 个服务此前都没有 schema，HA 不做任何校验 —— 字段名
+    #   拼错（vin→vni）或类型不对时会一路传进业务代码，变成难懂的异常。
+    #   schema 集中在 service_schemas.py，全部带 extra=ALLOW_EXTRA，
+    #   老脚本传文档外的键仍然可用。
+    _S = SERVICE_SCHEMAS
+    hass.services.async_register(DOMAIN, SERVICE_REFRESH, _handle_refresh,
+                                 schema=_S.get(SERVICE_REFRESH))
+    hass.services.async_register(DOMAIN, SERVICE_WAKEUP, _handle_wakeup,
+                                 schema=_S.get(SERVICE_WAKEUP))
+    hass.services.async_register(DOMAIN, SERVICE_DUMP_ABILITY, _handle_dump_ability,
+                                 schema=_S.get(SERVICE_DUMP_ABILITY))
 
     hass.services.async_register(DOMAIN, SERVICE_PROBE_SEND_CMD,
-                                 _handle_probe_send_command)
+                                 _handle_probe_send_command,
+                                 schema=_S.get(SERVICE_PROBE_SEND_CMD))
     hass.services.async_register(DOMAIN, SERVICE_DUMP_REALTIME_STATE,
                                   _handle_dump_realtime_state,
-                                  supports_response=SupportsResponse.OPTIONAL)
+                                  supports_response=SupportsResponse.OPTIONAL,
+                                  schema=_S.get(SERVICE_DUMP_REALTIME_STATE))
     hass.services.async_register(DOMAIN, SERVICE_GET_TRAVEL, _handle_get_travel,
-                                  supports_response=SupportsResponse.OPTIONAL)
+                                  supports_response=SupportsResponse.OPTIONAL,
+                                  schema=_S.get(SERVICE_GET_TRAVEL))
     hass.services.async_register(DOMAIN, SERVICE_GET_CHARGE, _handle_get_charge,
-                                  supports_response=SupportsResponse.OPTIONAL)
+                                  supports_response=SupportsResponse.OPTIONAL,
+                                  schema=_S.get(SERVICE_GET_CHARGE))
     hass.services.async_register(DOMAIN, SERVICE_GET_SVM_PHOTO, _handle_get_svm_photo,
-                                  supports_response=SupportsResponse.OPTIONAL)
+                                  supports_response=SupportsResponse.OPTIONAL,
+                                  schema=_S.get(SERVICE_GET_SVM_PHOTO))
     hass.services.async_register(DOMAIN, SERVICE_GET_SENTINEL_VIDEOS,
                                  _handle_get_sentinel_videos,
-                                 supports_response=SupportsResponse.OPTIONAL)
+                                 supports_response=SupportsResponse.OPTIONAL,
+                                 schema=_S.get(SERVICE_GET_SENTINEL_VIDEOS))
     hass.services.async_register(DOMAIN, SERVICE_GET_FILE_URLS,
                                  _handle_get_file_urls,
-                                 supports_response=SupportsResponse.OPTIONAL)
+                                 supports_response=SupportsResponse.OPTIONAL,
+                                 schema=_S.get(SERVICE_GET_FILE_URLS))
     hass.services.async_register(DOMAIN, SERVICE_CREATE_TASK, _handle_create_task,
-                                  supports_response=SupportsResponse.OPTIONAL)
+                                  supports_response=SupportsResponse.OPTIONAL,
+                                  schema=_S.get(SERVICE_CREATE_TASK))
     hass.services.async_register(DOMAIN, SERVICE_GET_TASKS, _handle_get_tasks,
-                                  supports_response=SupportsResponse.OPTIONAL)
+                                  supports_response=SupportsResponse.OPTIONAL,
+                                  schema=_S.get(SERVICE_GET_TASKS))
     hass.services.async_register(DOMAIN, SERVICE_UPDATE_TASK, _handle_update_task,
-                                  supports_response=SupportsResponse.OPTIONAL)
+                                  supports_response=SupportsResponse.OPTIONAL,
+                                  schema=_S.get(SERVICE_UPDATE_TASK))
     hass.services.async_register(DOMAIN, SERVICE_DELETE_TASK, _handle_delete_task,
-                                  supports_response=SupportsResponse.OPTIONAL)
+                                  supports_response=SupportsResponse.OPTIONAL,
+                                  schema=_S.get(SERVICE_DELETE_TASK))
 
     _LOGGER.debug(
         "已注册服务: %s.refresh / %s.wakeup / %s.dump_ability / %s.get_travel",
         DOMAIN, DOMAIN, DOMAIN, DOMAIN)
+
+
+async def _async_entry_updated(hass: HomeAssistant, entry: ConfigEntry) -> None:
+    """条目更新 → 仅当**选项**变了才重载。
+
+    ★ 2026-12-08：本集成会在 token 轮换时 ``async_update_entry(data=…)``，
+      那同样会触发 update listener。若不加过滤，每次回写 token 就整条重载，
+      重载又会重新登录 → 抖动甚至风暴。这里只比较 options。
+    """
+    store = hass.data.setdefault("lixiang_auto__options", {})
+    prev = store.get(entry.entry_id)
+    cur = dict(entry.options or {})
+    store[entry.entry_id] = cur
+    if prev is None or prev == cur:
+        return
+    _LOGGER.info("选项已变更，重载条目 %s 使其生效", entry.entry_id[:8])
+    await hass.config_entries.async_reload(entry.entry_id)
 
 
 async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
@@ -1601,11 +1730,37 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                 poller.stop()
             except Exception:  # noqa: BLE001
                 _LOGGER.exception("停止通知轮询失败")
-        hass.data[DOMAIN].pop(entry.entry_id)
-        # 最后一个条目卸载时移除服务
-        if not hass.data.get(DOMAIN):
-            for svc in (SERVICE_REFRESH, SERVICE_WAKEUP, SERVICE_DUMP_ABILITY):
+        # ★ 2026-12-08：停掉协调器的轮询定时器。
+        #   DataUpdateCoordinator 的定时器只在 async_shutdown 时取消；
+        #   不显式调用的话，重载后旧实例仍在后台打云端接口
+        #   （新版 HA 会因 config_entry 上下文自动绑定，老版本不会）。
+        coord = data.get("coordinator")
+        if coord is not None:
+            try:
+                await coord.async_shutdown()
+            except Exception:  # noqa: BLE001
+                _LOGGER.exception("停止协调器失败")
+        hass.data[DOMAIN].pop(entry.entry_id, None)
+        # ★ 2026-12-08：属性共享缓存按条目清理。
+        #   缓存值里握着 coordinator.data 的引用 —— 不清掉的话，卸载后
+        #   上一帧数据还会被 hass.data 一直吊着（内存 + 可能出现陈旧值）。
+        _attr_cache = hass.data.get("lixiang_auto__attr_cache")
+        if isinstance(_attr_cache, dict):
+            for _k in [_k for _k in _attr_cache if _k[0] == entry.entry_id]:
+                _attr_cache.pop(_k, None)
+        # 最后一个条目卸载时清理服务与注入的前端资源
+        if not (hass.data.get(DOMAIN) or {}):
+            for svc in _ALL_SERVICES:
                 if hass.services.has_service(DOMAIN, svc):
                     hass.services.async_remove(DOMAIN, svc)
-            _LOGGER.debug("已移除服务")
+            _LOGGER.debug("已移除 %d 个服务", len(_ALL_SERVICES))
+            # ★ 2026-12-08：摘掉 add_extra_js_url 注入的脚本。
+            #   否则删掉集成后 index 里还挂着一个 404 的 <script>。
+            try:
+                from homeassistant.components.frontend import remove_extra_js_url
+
+                for _url in hass.data.pop("lixiang_auto__extra_js", ()) or ():
+                    remove_extra_js_url(hass, _url)
+            except Exception as err:  # noqa: BLE001
+                _LOGGER.debug("移除前端资源失败（可忽略）: %s", err)
     return unload_ok

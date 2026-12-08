@@ -388,6 +388,23 @@ _VEHICLE_INFO_ATTRS = (
     ("isSupportBle", "支持蓝牙钥匙"), ("usageType", "用途类型"),
 )
 
+#: 不写入 recorder 的属性（★ 2026-12-08 性能改造）。
+#:
+#: 问题：每个实体都挂着「车型 / 车型能力（约 20 项）/ 14 项车辆信息 /
+#: 上报时间」等近 40 个字段，110 个实体 × 每次刷新都会整份写进历史库，
+#: 一天下来能堆出几十万条大 JSON —— 数据库膨胀、历史查询变慢，
+#: 而这些字段要么是静态的、要么卡片只用当前值（不需要历史）。
+#:
+#: `_attr_unrecorded_attributes` 让它们**保留在 state 里**（前端照常读），
+#: 但不落库、不进历史。对卡片零影响，对 recorder 是数量级的减负。
+_UNRECORDED_ATTRS = frozenset({
+    "车型", "车系", "车型能力",
+    "上报时间", "数据年龄", "轮询时间",
+    "纬度", "经度", "海拔", "朝向", "速度", "GPS时间",
+    "卫星数", "定位有效", "连续无效次数", "漂移过滤",
+    *[label for _key, label in _VEHICLE_INFO_ATTRS],
+})
+
 
 # ---------- 车型功能过滤 ----------
 # ★ 2026-09-28：映射表与 feature_of 已提升到 features.py，供 sensor /
@@ -578,6 +595,8 @@ class LiCarSensor(CoordinatorEntity, RestoreSensor):
     """理想车传感器 (在线状态 + 实时信号)"""
 
     _attr_has_entity_name = True
+    # ★ 2026-12-08：静态/高频属性不进历史库（见 _UNRECORDED_ATTRS 的说明）。
+    _unrecorded_attributes = _UNRECORDED_ATTRS
 
     def __init__(self, coordinator, description, device_info, vin: str) -> None:
         super().__init__(coordinator)
@@ -767,48 +786,66 @@ class LiCarSensor(CoordinatorEntity, RestoreSensor):
     @property
     def extra_state_attributes(self) -> dict:
         attrs: dict = {}
-        # ★ 2026-10-02：暴露「车型 + 能力」，供前端卡片按车型适配
-        #   数据源：coordinator 探测到的 features（运行时真实能力，非静态表）
+        # ★ 2026-12-08 效率：下面这段原本【每个实体每轮】都做一遍
+        #   「device_registry 查询 + 正则匹配 + _vehicle_info 解析（还调了两次）」，
+        #   100+ 个传感器 × 每轮 = 几百次重复劳动，而结果完全相同
+        #   （同一个设备、同一份车辆信息）。改为按 entry 缓存一次，数据帧不变就复用。
+        _entry_key = ""
         try:
-            from homeassistant.helpers import device_registry as _dr  # noqa: PLC0415
-
-            _entry = self.coordinator.config_entry if hasattr(self.coordinator, "config_entry") else None
-            _store = (self.hass.data.get(DOMAIN) or {})
-            _d = _store.get(_entry.entry_id if _entry else "", {}) or {}
-            # 车型名：优先本实体的设备（device_registry），其次 VSS 车辆信息
-            _mdl = ""
+            _entry = (self.coordinator.config_entry
+                      if hasattr(self.coordinator, "config_entry") else None)
+            _entry_key = _entry.entry_id if _entry else ""
+        except Exception:  # noqa: BLE001
+            _entry_key = ""
+        _cache = self.hass.data.setdefault("lixiang_auto__attr_cache", {})
+        _ckey = (_entry_key, getattr(self, "registry_entry", None)
+                 and self.registry_entry.device_id)
+        _cached = _cache.get(_ckey)
+        if _cached is None or _cached[0] is not self.coordinator.data:
+            _shared: dict = {}
+            # 车辆信息解析（原本每实体每轮一次，同一帧内结果完全相同）
+            _vi = _vehicle_info(self.coordinator.data or {})
             try:
-                _dev = _dr.async_get(self.hass).async_get(
-                    self.registry_entry.device_id
-                ) if getattr(self, "registry_entry", None) else None
-                if _dev is not None:
-                    _mdl = _dev.model or _dev.name or ""
+                from homeassistant.helpers import device_registry as _dr  # noqa: PLC0415
+
+                # 车型名：优先本实体的设备（device_registry），其次 VSS 车辆信息
+                _mdl = ""
+                try:
+                    _dev = _dr.async_get(self.hass).async_get(
+                        self.registry_entry.device_id
+                    ) if getattr(self, "registry_entry", None) else None
+                    if _dev is not None:
+                        _mdl = _dev.model or _dev.name or ""
+                except Exception:  # noqa: BLE001
+                    pass
+                if not _mdl:
+                    _mdl = (_vi.get("车型") or _vi.get("modelName")
+                            or _vi.get("model") or "")
+                if _mdl:
+                    _shared["车型"] = _mdl
+                    # 车系代号（L6/L7/L8/L9/MEGA/i8）—— 前端据此适配布局
+                    import re as _re  # noqa: PLC0415
+                    _m = _re.search(r"(MEGA|L[6-9]|i[6-9]|ONE)", str(_mdl), _re.I)
+                    if _m:
+                        _shared["车系"] = _m.group(1).upper()
+                # 能力（coordinator 探测到的真实能力）
+                _store = (self.hass.data.get(DOMAIN) or {})
+                _d = _store.get(_entry_key, {}) or {}
+                _caps = _d.get("features") or {}
+                if _caps:
+                    _b = {k: bool(v) for k, v in _caps.items()
+                          if isinstance(v, (bool, int))}
+                    if _b:
+                        _shared["车型能力"] = _b
+                # 车辆基本信息（型号 / 系统版本 / 里程等结构化字段）
+                for _k, _label in _VEHICLE_INFO_ATTRS:
+                    if _k in _vi and _vi[_k] not in (None, ""):
+                        _shared[_label] = _vi[_k]
             except Exception:  # noqa: BLE001
                 pass
-            if not _mdl:
-                _vi2 = _vehicle_info(self.coordinator.data or {})
-                _mdl = (_vi2.get("车型") or _vi2.get("modelName")
-                        or _vi2.get("model") or "")
-            if _mdl:
-                attrs["车型"] = _mdl
-                # 车系代号（L6/L7/L8/L9/MEGA/i8）—— 前端据此适配布局
-                import re as _re  # noqa: PLC0415
-                _m = _re.search(r"(MEGA|L[6-9]|i[6-9]|ONE)", str(_mdl), _re.I)
-                if _m:
-                    attrs["车系"] = _m.group(1).upper()
-            # 能力（coordinator 探测到的真实能力）
-            _caps = _d.get("features") or {}
-            if _caps:
-                _b = {k: bool(v) for k, v in _caps.items()
-                      if isinstance(v, (bool, int))}
-                if _b:
-                    attrs["车型能力"] = _b
-        except Exception:  # noqa: BLE001
-            pass
-        vi = _vehicle_info(self.coordinator.data or {})
-        for key, label in _VEHICLE_INFO_ATTRS:
-            if key in vi and vi[key] not in (None, ""):
-                attrs[label] = vi[key]
+            _cached = (self.coordinator.data, _shared)
+            _cache[_ckey] = _cached
+        attrs.update(_cached[1])
         sig = self._vss()
         if sig:
             ts = sig.get("ts")

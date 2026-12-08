@@ -61,6 +61,7 @@ from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.event import async_track_time_interval
 
 from .const import CONF_VIN, DOMAIN, LOGGER_NAME
+from .const import CONF_ENABLE_NOTIFY_POLL, DEFAULT_ENABLE_NOTIFY_POLL
 from .entity_helper import route_id_of_vin
 from .device import build_device_info
 
@@ -68,6 +69,13 @@ _LOGGER = logging.getLogger(LOGGER_NAME)
 
 EVENT_NOTIFICATION = "lixiang_auto_notification"
 POLL_INTERVAL = timedelta(seconds=60)     # 通知轮询间隔
+#: ★ 2026-12-08：车辆离线（休眠）时的通知轮询间隔。
+#:
+#:   通知轮询是独立于协调器的第二条定时器，原来固定 60s —— 车辆停着一天
+#:   也要打 1440 次 MMS 接口。车辆离线时没有任何实时事件可等，降到 5 分钟
+#:   完全够用（通知是服务端排队的，晚几分钟拉不会丢，漏拉也不会重复推：
+#:   requestId 去重表 _seen 保证同一条只触发一次）。
+OFFLINE_POLL_INTERVAL = timedelta(seconds=300)
 MAX_SEEN = 500                            # 已见 requestId 上限
 
 # ★ 默认只推送【车辆通知（预警）】—— category='vehicle'
@@ -105,10 +113,20 @@ async def async_setup_entry(
         return
 
     # ① 先启动通知轮询（不依赖实体创建）
-    session = _NotifyPoller(hass, li_api, config_entry.entry_id)
-    data["notify_poller"] = session
-    session.start()
-    _LOGGER.info("通知轮询已启动（间隔 %s）", POLL_INTERVAL)
+    #   ★ 2026-12-08：可在选项里关掉（enable_notify_poll）—— 这是全集成里
+    #     最密的一条独立定时器（在线 60s 一次），不用告警联动的用户关掉即可
+    #     彻底省掉这批请求。关掉后连定时器都不创建，不是"空转"。
+    _poll_on = bool(config_entry.options.get(
+        CONF_ENABLE_NOTIFY_POLL, DEFAULT_ENABLE_NOTIFY_POLL))
+    if _poll_on:
+        session = _NotifyPoller(hass, li_api, config_entry.entry_id,
+                                coordinator=coordinator)
+        data["notify_poller"] = session
+        session.start()
+        _LOGGER.info("通知轮询已启动（间隔 %s）", POLL_INTERVAL)
+    else:
+        data.pop("notify_poller", None)
+        _LOGGER.info("通知轮询已在选项中关闭（不再请求云端消息中心）")
 
     # ② 再创建实体
     entities = [LiCarNotifier(li_api, device_info, vin)]
@@ -144,13 +162,17 @@ class LiCarNotifier(NotifyEntity):
 class _NotifyPoller:
     """轮询服务器通知，抛 HA 事件。"""
 
-    def __init__(self, hass: HomeAssistant, li_api, entry_id: str) -> None:
+    def __init__(self, hass: HomeAssistant, li_api, entry_id: str,
+                 coordinator=None) -> None:
         self._hass = hass
         self._api = li_api
         self._entry_id = entry_id
+        self._coordinator = coordinator
         self._seen: set[str] = set()
         self._first_run = True
         self._unsub = None
+        # ★ 2026-12-08：上次真正发起请求的时间（monotonic）——离线降频用
+        self._last_poll: float = 0.0
 
     def start(self) -> None:
         self._unsub = async_track_time_interval(
@@ -172,6 +194,21 @@ class _NotifyPoller:
 
     async def _async_poll(self, _now) -> None:
         
+        # ★ 2026-12-08：车辆离线时降频到 OFFLINE_POLL_INTERVAL。
+        #   定时器仍按 60s 触发（便宜），但真正发请求要满足间隔。
+        #   在线状态来自协调器的在线探测，未知（None）时按在线处理 —— 宁可多拉。
+        import time as _t
+        _nowm = _t.monotonic()
+        try:
+            _online = (self._coordinator.vehicle_online()
+                       if self._coordinator is not None else None)
+        except Exception:  # noqa: BLE001
+            _online = None
+        if _online is False and self._last_poll:
+            if (_nowm - self._last_poll) < OFFLINE_POLL_INTERVAL.total_seconds():
+                return
+        self._last_poll = _nowm
+
         try:
             msgs = await self._hass.async_add_executor_job(
                 self._api.get_notifications, 1, 20, 1)

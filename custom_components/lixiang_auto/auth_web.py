@@ -209,7 +209,12 @@ class LiXiangLoginCreateView(HomeAssistantView):
 
     url = "/lixiang-login/create"
     name = "api:lixiang_auto:login_create"
-    requires_auth = False
+    # ★ 2026-12-08 安全修复：原为 False —— 任何人都能匿名 POST 手机号+密码
+    #   建一个登录会话（会话表在内存里、无上限），既是资源消耗点，也让
+    #   /lixiang-login 页面能被外部随意拉起。这个端点【没有任何前端在调用】
+    #   （config_flow 用的是进程内 create_session），只是测试/调试口，
+    #   因此直接要求 HA 鉴权：匿名请求一律 401，正常用户完全不受影响。
+    requires_auth = True
 
     async def post(self, request: web.Request) -> web.Response:
         try:

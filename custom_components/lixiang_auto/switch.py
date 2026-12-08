@@ -385,6 +385,13 @@ class LiCarSwitch(CoordinatorEntity, SwitchEntity):
     """理想车控开关（座椅/方向盘加热通风）."""
 
     _attr_has_entity_name = True
+    # ★ 2026-12-08：下面这些属性是写死的协议说明（cmd_data_* / 实车验证…），
+    #   每轮都随 state 写进历史库纯属浪费 —— 保留在 state 里给卡片看，
+    #   但不落库。
+    _unrecorded_attributes = frozenset({
+        "cmd_key", "control_type", "cmd_data_协议", "cmd_data_来源",
+        "实车验证", "状态语义", "上报时间",
+    })
 
     def __init__(self, coordinator, li_api, device_info, vin: str,
                  suffix: str, name: str, icon: str,
@@ -656,7 +663,12 @@ class LiCarSwitch(CoordinatorEntity, SwitchEntity):
             from .m01_state import is_m_series
 
             if is_m_series(getattr(self, "_ability", None)):
-                return self._api.set_charge_appointment(level != 0)
+                # ★ 2026-12-08：`set_charge_appointment` 是**同步 HTTP**
+                #   （li_api 内部走 urllib，超时 20s）—— 直接在事件循环里
+                #   await 会卡死整个 HA（blocking-call 告警）。
+                #   与下面的 send_command 一样必须丢 executor。
+                return await self.hass.async_add_executor_job(
+                    self._api.set_charge_appointment, level != 0)
 
             # ★ 预约充电开关：
             #   App 是把「开关 + 模式 + 时间区间」打包下发的：
@@ -683,31 +695,25 @@ class LiCarSwitch(CoordinatorEntity, SwitchEntity):
             }
         elif self._control_type == "__INSULATION__":
             # ★ 电池保温（充电保温）—— **按车型分派**（2026-10-18）
-            #   M 系（理想ONE 专属）：官方 NetApiConst.chargeWarmSwitch
-            #     POST /ssp-as-mobile-api/v1-0/vehicles/battery-warm-switch
-            #     body {vin, switchState:"1"/"0"}（同步端点，不需 JOB 长连接）
-            #   X 系：无此端点，仍走 remote_charge_control（JOB → HTTP 必 2009）
-            from .m01_state import is_m_series
-
-            if is_m_series(getattr(self, "_ability", None)):
-                return self._api.set_charge_warm(level != 0)
-
-            # ★ 电池保温（充电保温）—— **按车型分派**（2026-10-18）
             #
             #   权威依据：官方 M 系代码 `NetApiConst.chargeWarmSwitch`
             #     → POST /ssp-as-mobile-api/v1-0/vehicles/battery-warm-switch
-            #       body {vin, switchState:"1"/"0"}
+            #       body {vin, switchState:"1"/"0"}（同步端点，不需 JOB 长连接）
             #     且 M 系配置表有 `SetChargeInsulation`，X 系表**没有这一条**
-            #       → 这是【理想 ONE 专属】：M 系走这个**同步端点**，
-            #         不需要 JOB 长连接，也不该落到下面的 2009 路径。
+            #       → 这是【理想 ONE 专属】：M 系走这个同步端点，
+            #         不该落到下面的 2009 路径。
             #
             #   X 系（L 系列）无此端点，仍走原来的
             #     cmdKey=remote_charge_control + controlType='2'（走 JOB，
             #     HTTP 必 2009 —— 我们 2026-09 已实测）。
+            #
+            #   ★ 2026-12-08：本分支原来把同一段 is_m_series 判定写了两遍
+            #      （第二遍是重复的死代码，已删）；同步调用同样改走 executor。
             from .m01_state import is_m_series
 
             if is_m_series(getattr(self, "_ability", None)):
-                return self._api.set_charge_warm(level != 0)
+                return await self.hass.async_add_executor_job(
+                    self._api.set_charge_warm, level != 0)
 
             # ★ 2026-09-24 新增：电池保温
             #   App: controlType='2', batteryInsulation: "1"/"0"
