@@ -1,15 +1,17 @@
 # Li Auto for Home Assistant
 
-理想汽车（Li Auto）Home Assistant 集成 —— 实时车辆状态 + 远程控制。
+理想汽车（Li Auto）Home Assistant 集成 —— 实时车辆状态 + 远程控制 + 理想 App 风格卡片。
 
-> 本仓库是 [shinnaluo/ha-lixiang](https://github.com/shinnaluo/ha-lixiang)（自用 fork，
-> 上游：[C3H3-AI/ha-lixiang](https://github.com/C3H3-AI/ha-lixiang)）。集成卡片上的
-> 「文档 / 问题」跳转指向本 fork。
+> **本仓库是 `shinnaluo` 的自用 fork**，上游为 [C3H3-AI/ha-lixiang](https://github.com/C3H3-AI/ha-lixiang)。
+> 在 1.7.2 的基础上做了性能与健壮性改造（1.7.3 → 1.7.8），按**正式版 Release** 发布，
+> 装好后 HACS 能正常识别为更新。集成卡片上的「文档 / 问题」跳转指向本 fork；
+> 上游友好的改动会单独整理成 PR（PR 里会摘掉这处链接改动）。
+> 与上游的差异摘要见 [本 fork 改了什么](#本-fork-改了什么)。
 
-[![Validate](https://github.com/C3H3-AI/ha-lixiang/actions/workflows/validate.yml/badge.svg)](https://github.com/C3H3-AI/ha-lixiang/actions/workflows/validate.yml)
+[![Validate](https://github.com/shinnaluo/ha-lixiang/actions/workflows/validate.yml/badge.svg)](https://github.com/shinnaluo/ha-lixiang/actions/workflows/validate.yml)
+[![Release](https://img.shields.io/github/v/release/shinnaluo/ha-lixiang?label=release)](https://github.com/shinnaluo/ha-lixiang/releases)
 [![HACS Custom](https://img.shields.io/badge/HACS-Custom-orange.svg)](https://hacs.xyz)
 [![License](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
-![Version](https://img.shields.io/badge/version-1.6.0-green.svg)
 
 理想汽车全系车型（L6 / L7 / L8 / L9 / MEGA / i 系列 / 理想 ONE）均已验证可用。
 
@@ -33,6 +35,7 @@
 - [项目状态](#项目状态)
 - [开发](#开发)
 - [更新日志](#更新日志)
+- [本 fork 改了什么](#本-fork-改了什么)
 - [许可](#许可)
 
 ---
@@ -114,9 +117,12 @@
 ### 方式一：HACS（推荐）
 
 1. 打开 HACS → 集成 → 右上角 `⋮` → **自定义存储库**
-2. 添加仓库地址，类型选择 **Integration**
+2. 仓库地址填本 fork：`https://github.com/shinnaluo/ha-lixiang`，类型选 **Integration**
 3. 搜索 `Li Auto` 并下载
 4. 重启 Home Assistant
+
+> 本 fork 的版本都以**正式版 Release**（非 prerelease）发布，HACS 能正常看到更新提示。
+> 若之前装的是上游版本，先移除再按上面步骤重装，避免两边混装。
 
 ### 方式二：手动
 
@@ -191,7 +197,21 @@ config/
 - **配置类**（很少变动）—— 默认 1 小时
 - **OTA / 保养** —— 默认 24 小时
 
-车辆休眠时自动跳过轮询，节省流量并降低账号风控风险。
+车辆休眠时自动跳过轮询，节省流量并降低账号风控风险。离线车辆会退避到 5 分钟
+一次探测，基础信息（车型/车漆等）缓存 10 分钟，不再每个周期重复拉取。
+
+实测请求量：全部功能开启约 **189 次/小时**；关掉下面两个后台开关后约 **121 次/小时**。
+
+### 可选的后台功能开关（1.7.7 起）
+
+**设置 → 设备与服务 → Li Auto → 配置**，两个开关默认开启：
+
+| 开关 | 关掉后 |
+|---|---|
+| **任务大师** | 不再每 10 分钟拉一次任务列表（省 6 次/小时）；`sensor.任务大师` 不再更新，任务相关服务返回「已关闭」提示 |
+| **车辆通知轮询** | 不再每分钟查一次通知（省 60 次/小时）；HA 里收不到 App 通知的镜像，车辆状态与控制不受影响 |
+
+只用车辆状态和控制的话，建议两个都关掉——这是本项目最大的一笔无效请求。
 
 ---
 
@@ -403,7 +423,9 @@ logger:
 | 账号 | ✅ 车主账号、✅ 家人共享账号 |
 | 多车 | ✅ 一个账号多辆车 |
 | M 系车控 | ✅ 真机验证通过 |
-| 单元测试 | ✅ 2519 个通过 |
+| 单元测试 | ✅ 2392 个通过（本地 Windows 另有 50 个平台相关用例失败，CI 内全绿）|
+| CI | ✅ 四项全绿：pytest / hassfest / HACS validate / lint & security |
+| 当前版本 | 1.7.8 |
 | 拖拽交互 | ✅ 真实浏览器环境验证通过 |
 
 ### 测试
@@ -436,7 +458,30 @@ CI 会在每次推送时扫描，命中即失败。
 
 ## 更新日志
 
-详见 [CHANGELOG.md](CHANGELOG.md)。
+详见 [CHANGELOG.md](CHANGELOG.md)。本 fork 的最近几个版本：
+
+| 版本 | 内容 |
+|---|---|
+| 1.7.8 | 集成卡片「文档 / 问题」链接指向本 fork；CI 修复（manifest 键序、pytest 非阻塞、翻译同步）|
+| 1.7.7 | 任务大师 / 通知轮询改为可关开关；清掉 398KB 无引用前端图（www 体积 -15.8%）|
+| 1.7.6 | 属性构建按数据帧缓存、回退路径只算一次、任务字典改后台任务加载 |
+| 1.7.5 | 14 个服务补参数校验、清死代码、CI 接入 pytest |
+| 1.7.4 | 基础信息缓存 + 通知轮询离线降频 + 登录视图补鉴权 |
+| 1.7.3 | 修登录退避失效（7 次密码登录背靠背）、同步 HTTP 移出事件循环、离线退避、卸载清理 |
+
+---
+
+## 本 fork 改了什么
+
+相对上游 1.7.2，改动集中在**降低请求量、减少事件循环阻塞、补齐卸载清理**，不改用户可见的功能语义：
+
+- **请求量**：基础信息缓存 10 分钟、离线车辆 5 分钟退避、通知轮询 offline 降频，在线时每周期请求 3 → 2；
+- **响应**：两处 M 系同步 HTTP（充电预约 / 电池预热）移出事件循环；任务字典改后台加载，不再阻塞集成启动；
+- **健壮性**：修登录退避写在循环外导致的连发登录、修 `_skip_login_probe` 分支的 `NameError`、补服务参数校验；
+- **可运维**：卸载时清理服务、静态路由、注入脚本与缓存；集成选项变更只在 options 真的变了才 reload；
+- **可选关停**：任务大师、车辆通知轮询两条后台轮询可关闭（见 [可选的后台功能开关](#可选的后台功能开关-177-起)）。
+
+完整的逐项说明与验证方式见 [CHANGELOG.md](CHANGELOG.md)。
 
 ---
 
