@@ -106,6 +106,22 @@ jobs:
           done
           exit $fail
 
+      # ★ 2026-12-08 新增：未定义名字检查。
+      #   背景（真实事故）：1.7.3 把 _ALL_SERVICES 提到模块顶部，引用了下方才定义的
+      #   SERVICE_* 常量 → 包一 import 就 NameError，HA 显示「无法加载配置向导」。
+      #   py_compile 只查语法，pytest 里没有用例 import 整个包，于是 CI 全绿、
+      #   用户却装不上。pyflakes 的 undefined name 正好覆盖这一类。
+      - name: 未定义名字检查
+        run: |
+          python -m pip install --quiet pyflakes
+          out=$(python -m pyflakes custom_components/lixiang_auto | grep -E "undefined name|syntax error" || true)
+          if [ -n "$out" ]; then
+            echo "$out"
+            echo "::error::存在未定义名字（模块级会直接导致集成无法加载）"
+            exit 1
+          fi
+          echo "未定义名字检查通过"
+
       - name: JSON 有效性
         run: |
           set -e

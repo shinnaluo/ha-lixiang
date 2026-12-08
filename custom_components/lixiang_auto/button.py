@@ -22,6 +22,7 @@ from typing import Any
 from homeassistant.components.button import ButtonEntity
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
+from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
@@ -236,10 +237,12 @@ class LiM01ChargeButton(CoordinatorEntity, ButtonEntity):
             _LOGGER.info("车控 %s 已执行: %s", self._command_key, res)
             if not (res or {}).get("ok"):
                 _fail = (res or {}).get("msg") or "下发失败"
-                raise _label(getattr(self, "_attr_name", None) or "车控", _fail) from err
+                _name = getattr(self, "_attr_name", None) or "车控"
+                raise HomeAssistantError(f"{_name}：{_fail}")
         except Exception as err:  # noqa: BLE001
             _LOGGER.error("车控 %s 失败: %s", self._command_key, err)
-            raise _label(getattr(self, "_attr_name", None) or "车控", err) from err
+            _name = getattr(self, "_attr_name", None) or "车控"
+            raise HomeAssistantError(f"{_name}：{err}") from err
 
     @property
     def extra_state_attributes(self) -> dict:

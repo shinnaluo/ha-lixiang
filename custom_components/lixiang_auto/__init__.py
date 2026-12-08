@@ -11,7 +11,9 @@
 
 from __future__ import annotations
 
+import json
 import logging
+from typing import Any
 
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import Platform
@@ -29,6 +31,7 @@ from .client import LiCarClient
 from .const import (
     APP_LIVIS,
     APP_LIXIANG,
+    CONF_ACCESS_TOKEN,
     CONF_APP_TOKEN,
     CONF_APP_TYPE,
     CONF_DEVICE_ID,
@@ -48,6 +51,7 @@ from .const import (
     LOGGER_NAME,
 )
 from .coordinator import LiCarCoordinator
+from .diag_redact import safe_filename_token
 from .service_schemas import SERVICE_SCHEMAS
 from .signer import LiCarSigner
 
@@ -174,25 +178,6 @@ PLATFORMS: list[Platform] = [
 CONFIG_SCHEMA = cv.config_entry_only_config_schema(DOMAIN)
 
 _LOGGER = logging.getLogger(LOGGER_NAME)
-
-#: 本集成注册的全部服务 —— 卸载时逐个清理，避免残留成"僵尸服务"。
-_ALL_SERVICES: tuple[str, ...] = (
-    SERVICE_REFRESH,
-    SERVICE_WAKEUP,
-    SERVICE_DUMP_ABILITY,
-    SERVICE_PROBE_SEND_CMD,
-    SERVICE_DUMP_REALTIME_STATE,
-    SERVICE_GET_TRAVEL,
-    SERVICE_GET_CHARGE,
-    SERVICE_GET_SVM_PHOTO,
-    SERVICE_GET_SENTINEL_VIDEOS,
-    SERVICE_GET_FILE_URLS,
-    SERVICE_CREATE_TASK,
-    SERVICE_GET_TASKS,
-    SERVICE_UPDATE_TASK,
-    SERVICE_DELETE_TASK,
-)
-
 
 def _inject_frontend_js(hass: HomeAssistant, cards_dir) -> None:
     """把卡片脚本注入 HA 前端（index.html）。
@@ -825,6 +810,29 @@ SERVICE_CREATE_TASK = "create_task"
 SERVICE_GET_TASKS = "get_tasks"
 SERVICE_UPDATE_TASK = "update_task"
 SERVICE_DELETE_TASK = "delete_task"
+
+
+#: 本集成注册的全部服务 —— 卸载时逐个清理，避免残留成"僵尸服务"。
+#  ★ 2026-12-08 修（1.7.9）：这段原写在文件顶部，但它引用的 SERVICE_* 常量
+#    定义在下方（见 SERVICE_WAKEUP 那一组）。Python 自上而下执行，模块导入到
+#    这里就 NameError —— 整个包 import 失败，HA 表现为「无法加载配置向导」。
+#    现在紧跟常量定义之后，顺序正确。
+_ALL_SERVICES: tuple[str, ...] = (
+    SERVICE_REFRESH,
+    SERVICE_WAKEUP,
+    SERVICE_DUMP_ABILITY,
+    SERVICE_PROBE_SEND_CMD,
+    SERVICE_DUMP_REALTIME_STATE,
+    SERVICE_GET_TRAVEL,
+    SERVICE_GET_CHARGE,
+    SERVICE_GET_SVM_PHOTO,
+    SERVICE_GET_SENTINEL_VIDEOS,
+    SERVICE_GET_FILE_URLS,
+    SERVICE_CREATE_TASK,
+    SERVICE_GET_TASKS,
+    SERVICE_UPDATE_TASK,
+    SERVICE_DELETE_TASK,
+)
 
 
 def _async_register_services(hass: HomeAssistant) -> None:

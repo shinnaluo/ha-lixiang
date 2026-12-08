@@ -4,6 +4,41 @@
 
 ---
 
+## [1.7.9] — 2026-12-08
+
+### 紧急修复：集成装好后「无法加载配置向导」
+
+**症状**：全新安装 1.7.8，点「添加集成 → Li Auto」弹
+`无法加载配置向导: {"message":"Invalid handler specified"}`，
+`home-assistant.log` 里是
+`Error occurred loading flow for integration lixiang_auto: Exception importing custom_components.lixiang_auto.config_flow`，
+Traceback 最后一行 `NameError: name 'SERVICE_REFRESH' is not defined`（`__init__.py` line 180）。
+
+**根因**：1.7.3 为「卸载时清理服务」新增的 `_ALL_SERVICES` 元组被放在 `__init__.py`
+**模块顶部**，而它引用的 14 个 `SERVICE_*` 常量定义在文件后半段（第 812 行起）。
+Python 自上而下执行模块体，走到第 180 行就 `NameError` —— 整个包 import 失败，
+HA 拿不到 config flow，于是报「Invalid handler specified」。
+
+**为什么 CI 没拦住**：`py_compile` 只查语法；pytest 里没有任何用例 import 整个包
+（用例都是按文件路径加载子模块），所以 2392 个用例全绿也没发现。
+
+### 顺带修掉的「潜在」未定义名（都是上游就有的）
+
+`pyflakes --undefined-name` 扫出 8 处只在特定代码路径才会炸的名字，本次一并补齐：
+
+| 位置 | 名字 | 影响 |
+|---|---|---|
+| `__init__.py` 多处 | `json` | 调用导出/诊断服务时 `NameError` |
+| `__init__.py` | `Any`、`safe_filename_token`、`CONF_ACCESS_TOKEN` | 同上，相关分支不可用 |
+| `button.py` | `_label` | M 系车控**失败**分支抛 `NameError`，掩盖真实错误 |
+
+### CI 加固
+
+`lint & security` 作业新增「未定义名字检查」：`pyflakes` 报 `undefined name` 即失败。
+这类「语法合法、import 必炸」的问题以后进不了 main。
+
+---
+
 ## [1.7.8] — 2026-12-08
 
 > 集成卡片的「文档 / 问题」跳转改指向本分支仓库（自用 fork 配置，
