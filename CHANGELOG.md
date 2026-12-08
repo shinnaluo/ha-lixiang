@@ -4,6 +4,52 @@
 
 ---
 
+## [1.7.10] — 2026-12-08
+
+无功能变更，只做「结构清账」和「CI 别骗人」。
+
+### 敏感信息扫描不再空转（重要）
+
+`validate.yml` 里两个敏感扫描步骤一直是**摆设**：`SENSITIVE_PATTERNS` 没配，
+脚本直接 `exit 0` 跳过，日志只留一句「已跳过」。真实 VIN 进公开仓库这类事，
+扫描器从头到尾没机会报警。
+
+现在改成：
+
+- secret **缺失** → 用内置默认规则（手机号、内网 IP）**真扫**，命中只 `::warning::`，不阻断（避免误伤 main）
+- secret **已配置** → 用你自己的规则，命中即失败（保持原来 fail-closed 行为）
+
+> 想要 VIN、车牌这类项目专属规则，仍需在仓库 Settings → Secrets 里配 `SENSITIVE_PATTERNS`（JSON：`{"规则名":"正则"}`）。不配也能扫，只是规则是通用的。
+
+### brand 图标补到规范尺寸
+
+hassfest 一直警告 `icon.png` 192×192（应为 256）、`icon@2x.png` 384×384（应为 512）。
+`brand/logo.png` 本来就是 256×256、`logo@2x.png` 512×512，且与 icon **同一图案**，
+直接复用原生大图，不放大、不糊。
+
+### manifest 补 `categories`
+
+`categories: ["vehicles_transport.cars_evs", "energy.ev_charging"]`，
+对应 HA 2026.10 起的新分类体系，HACS / 集成列表里能被正确归类（车辆 / 车充）。
+
+### 死代码清理
+
+| 位置 | 内容 |
+|---|---|
+| `li_api.py` | `probe_send_command` **定义了 4 次**（docstring 完全相同），只有最后一份生效，删掉前 3 份 |
+| `li_api.py` | `probe_realtime_state` 末尾连续两个 `return`，第二个不可达，删 |
+| `auth_web.py` | 函数内又 `from .const import ACCOUNT_BASE` 一次（模块顶部已导入），删 |
+| `__init__.py` | 函数内 `safe_filename_token` 与 1.7.9 新增的模块级导入重复，删内层 |
+
+行为零变化，只是少 150 行噪音，以后 review 不再被重复定义误导。
+
+### CI 跟随上游
+
+`actions/checkout@v4 → v5`、`actions/setup-python@v5 → v6`，
+消掉「Node.js 20 已弃用、强制跑在 Node 24」的三条注解。
+
+---
+
 ## [1.7.9] — 2026-12-08
 
 ### 紧急修复：集成装好后「无法加载配置向导」

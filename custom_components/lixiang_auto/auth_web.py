@@ -143,7 +143,6 @@ class LiXiangLoginView(HomeAssistantView):
         #   · scope 用 "iam:client:type:app openid"
         from urllib.parse import urlencode
 
-        from .const import ACCOUNT_BASE
         from .pake_login import APP_LOGIN_PARAMS
 
         dev = s["device_id"]

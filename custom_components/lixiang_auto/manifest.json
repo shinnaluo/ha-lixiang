@@ -4,6 +4,10 @@
   "after_dependencies": [
     "frontend"
   ],
+  "categories": [
+    "vehicles_transport.cars_evs",
+    "energy.ev_charging"
+  ],
   "codeowners": [
     "@shinnaluo"
   ],
@@ -19,5 +23,5 @@
     "custom_components.lixiang_auto"
   ],
   "requirements": [],
-  "version": "1.7.9"
+  "version": "1.7.10"
 }

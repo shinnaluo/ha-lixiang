@@ -936,7 +936,6 @@ def _async_register_services(hass: HomeAssistant) -> None:
             #   default to not-exported, not default-to-leaked).
             from .diag_redact import (
                 redact_realtime_state, redact_entry_data, summarize_for_log,
-                safe_filename_token,
             )
             _safe = redact_realtime_state(res.get("data") or res)
             _safe["_entry"] = redact_entry_data(dict(entry.data))
