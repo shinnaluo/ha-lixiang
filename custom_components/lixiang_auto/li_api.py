@@ -711,6 +711,14 @@ def label_command_error(label: str, err: BaseException) -> BaseException:
     这里只做「实体名 + 原始错误」的拼接，并**保留 result_code/push_state**
     （自动化里常用它们做判断，不能因为换了个消息就丢掉）。
     """
+    if _is_unauthorized(err):
+        # ★ 2026-12-09：401 原文是 `HTTP 401 {"status":401,"path":...}`，
+        #   用户看不出该做什么。这里换成可执行的说明，原始报文留在括号里。
+        _tip = ("车控被服务端拒绝（HTTP 401）。读数据正常、只有车控被拒时，"
+                "一般是车控会话失效 —— 重载集成或重启 HA 后再试；"
+                "若仍然拒绝，请确认手机 App 里当前账号仍是该车车主")
+        _prefix = f"{label}：" if label else ""
+        return LiApiError(f"{_prefix}{_tip}（原始：{err}）")
     if not label:
         return err
     msg = f"{label}：{err}"
@@ -2594,12 +2602,19 @@ class LiApiClient:
             body["token"] = self._get_vat_token()
 
         # ★ 2026-09-23：重试逻辑收敛到 policy.run_with_retry
-        return run_with_retry(
-            _do,
-            on_token_expired=self.invalidate_tokens,
-            before_retry=_refresh_body,
-            policy=POLICY_COMMAND,
-        )
+        try:
+            return run_with_retry(
+                _do,
+                on_token_expired=self.invalidate_tokens,
+                before_retry=_refresh_body,
+                policy=POLICY_COMMAND,
+            )
+        except Exception as err:  # noqa: BLE001
+            if _is_unauthorized(err):
+                _LOGGER.warning(
+                    "车控 %s 已清 token 重试一次仍被 401 拒绝：%s",
+                    command_key, err)
+            raise
 
     def get_command_result(self, request_id: str) -> dict:
         """查询单条命令的执行结果（401 自动重试）。"""

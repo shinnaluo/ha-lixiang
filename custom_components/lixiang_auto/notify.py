@@ -173,6 +173,9 @@ class _NotifyPoller:
         self._unsub = None
         # ★ 2026-12-08：上次真正发起请求的时间（monotonic）——离线降频用
         self._last_poll: float = 0.0
+        # ★ 2026-12-09：连续失败计数。服务端 5xx 时按指数退避，
+        #   否则每 60 秒一条 warning，日志被刷满还白耗请求。
+        self._fail_streak: int = 0
 
     def start(self) -> None:
         self._unsub = async_track_time_interval(
@@ -207,14 +210,31 @@ class _NotifyPoller:
         if _online is False and self._last_poll:
             if (_nowm - self._last_poll) < OFFLINE_POLL_INTERVAL.total_seconds():
                 return
+        # ★ 2026-12-09：失败退避——60s × 2^(n-1)，封顶 30 分钟。
+        if self._fail_streak:
+            _wait = min(POLL_INTERVAL.total_seconds() * (2 ** (self._fail_streak - 1)),
+                        1800)
+            if self._last_poll and (_nowm - self._last_poll) < _wait:
+                return
         self._last_poll = _nowm
 
         try:
             msgs = await self._hass.async_add_executor_job(
                 self._api.get_notifications, 1, 20, 1)
         except Exception as err:  # noqa: BLE001
-            _LOGGER.warning("拉取服务器通知失败: %s", err)
+            self._fail_streak = min(self._fail_streak + 1, 6)
+            # 第一、二次 warn，之后降级为 debug（避免刷屏）
+            if self._fail_streak <= 2:
+                _LOGGER.warning("拉取服务器通知失败（连续 %d 次）: %s",
+                                self._fail_streak, err)
+            else:
+                _LOGGER.debug("拉取服务器通知仍失败（连续 %d 次）: %s",
+                              self._fail_streak, err)
             return
+
+        if self._fail_streak:
+            _LOGGER.info("通知拉取已恢复（此前连续失败 %d 次）", self._fail_streak)
+            self._fail_streak = 0
 
         _LOGGER.debug("拉到 %d 条通知", len(msgs))
         new_items = []

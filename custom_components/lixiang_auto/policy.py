@@ -165,7 +165,15 @@ def run_with_retry(
     while True:
         try:
             return call()
-        except TokenExpired as err:
+        except Exception as err:  # noqa: BLE001
+            # ★ 2026-12-09 修：原来只 `except TokenExpired`。
+            #   实测车控 cmd/send 被拒时抛的是普通 ApiError（走 urllib 的
+            #   HTTPError 分支，消息里带 "HTTP 401 Unauthorized"），
+            #   根本进不了这个分支 —— 文档写着「401 自动重试」，
+            #   实际一次都没重试过，用户只能连点两次才生效。
+            #   现在用兼容层 is_token_expired 判定（类型 / status / 消息三路）。
+            if not is_token_expired(err):
+                raise
             if not policy.retry_on_token_expired or attempts >= policy.max_retries:
                 raise
             attempts += 1
