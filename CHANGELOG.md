@@ -4,6 +4,46 @@
 
 ---
 
+## [1.8.2] — 2026-12-19
+
+合并上游 v1.7.3（`ca00b3a6`，6 个提交）。上游这批提交的性质是「参照社区 fork
+重新实现同一批改进」，与本仓库 1.7.3→1.8.1 的内容大面积重复，所以这次不是
+整块 merge，而是**逐条核对后只取我们确实没有的部分**。
+
+### 取回来的（我们原来没有）
+
+- **只读连接复用白名单**：原来只有三处显式 `keepalive=True`（VSS 批读 /
+  通知列表 / real-time-state）复用 TLS 连接；现在按「GET + 只读前缀」自动判定，
+  **车控结果轮询（cmd-result，命令期间每 1~2 秒一次）**、任务大师列表/字典、
+  用户设置列表也复用同一条连接。有副作用的 POST（车控 send / 任务保存 /
+  预约 / 唤醒）一律不进白名单，绝不重发。
+- **任务大师通道也复用连接**：`_signed_call_task` 原来直连 urllib，任务列表
+  每轮都重新握手，现在跟着白名单走。
+- `signals.by_freq()` / `paths_for()` 结果加模块级缓存（原来只在 coordinator
+  里间接复用）。
+- `client.get_basics()` 加 10 分钟 TTL（旧客户端路径，M 系早期车型会走）。
+- `scripts/li-release.sh`：上游的发版脚本（维护者工具，CI 不用）。
+
+### 没取的（逐条核过，我们已经等价或更强）
+
+| 上游改动 | 我们的现状 |
+| --- | --- |
+| `policy.run_with_retry` 用 `is_token_expired()` 三路判定 | 1.8.1 已经这么改（同一种写法） |
+| `config_flow` 退避 sleep 移进循环 | 已有 |
+| `button._label` NameError 修复 | 已有（改抛 `HomeAssistantError`） |
+| `auth_web` /lixiang-login/create 加鉴权 | 已有 |
+| `service_schemas` 严格版 | 我们这版更宽（不把 None 转成 "None"），保留 |
+| sensor 属性永久缓存 | 我们按数据帧缓存（每帧只重算一次），一致 |
+| notify 拉长定时器 | 我们用退避跳帧 + 日志降级，等价 |
+| `manifest` categories / after_dependencies / loggers | 已有 |
+| `validate.yml` 敏感规则单反斜杠 | 我们用 `\\.`（合法 JSON），且多一个 pytest job |
+
+### 校验
+
+- `pyflakes` 无 undefined name；整包 import 冒烟通过。
+- `tests/test_keepalive.py` 新增 6 条白名单用例（含「写请求绝不进白名单」）。
+- 全量 pytest 与 1.8.1 基线一致，失败项仍全部是环境性（本机无 git / node / bash）。
+
 ## [1.8.1] — 2026-12-09
 
 修一个「说得有、其实没有」的老问题：**401 自动重试从来没生效过**。

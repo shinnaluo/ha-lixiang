@@ -1296,9 +1296,11 @@ class LiApiClient:
             "Authorization": f"Bearer {bearer}",
             "User-Agent": f"m01/{SIGN_APP_VERSION} (iPad; iOS 16.7.12; Scale/2.00)",
         }
-        if keepalive:
+        if keepalive or _ka_readonly(method, path):
             # ★ 2026-12-09：复用连接（少一次 TCP+TLS 握手）。失败自动退回下面的
             #   urllib 路径，错误语义与之前完全一致。
+            # ★ 2026-12-19：再加只读白名单 —— cmd-result 轮询（车控结果每 1~2 秒
+            #   拉一次）、任务大师列表、用户设置这些 GET 也一并复用。
             return _http_json_ka(method, path, headers,
                                  body.encode() if body else None)
         req = urllib.request.Request(
@@ -1352,6 +1354,9 @@ class LiApiClient:
             "Authorization": f"Bearer {bearer}",
             "User-Agent": TASK_UA,
         }
+        if _ka_readonly(method, path):
+            return _http_json_ka(method, path, headers,
+                                 body.encode() if body else None)
         req = urllib.request.Request(
             API_APP + path, method=method,
             headers=headers, data=body.encode() if body else None)
@@ -1430,7 +1435,7 @@ class LiApiClient:
             "accept": self._TRAVEL_ACCEPT,
             "Authorization": f"Bearer {bearer}",
         }
-        if keepalive:
+        if keepalive or _ka_readonly(method, path):
             # ★ 2026-12-09：M 系每轮一次 real-time-state，也复用连接省握手；
             #   只读 GET 用，出任何连接层异常都会自动回退 urllib 原路径。
             return _http_json_ka(method, path, headers,
@@ -3214,6 +3219,28 @@ _SSL_CTX = None
 
 #: 线程局部 HTTPS 连接（urllib 每条请求都会重新握手，白花 100~300ms CPU+RTT）
 _KA = threading.local()
+
+#: 只读路径白名单 —— 命中就复用连接（★ 2026-12-19 合上游 1.7.3）。
+#  规则：GET + 前缀命中，或 VSS 批读（幂等 POST，不改状态）。
+#  有副作用的 POST（车控 / 任务保存 / 预约）一律不进白名单，绝不重发。
+_KA_READONLY_PREFIXES = (
+    "/ssp-cloud-vss-service/",                       # VSS 批量读（POST 幂等）
+    "/mms-api/",                                     # 消息中心
+    "/ssp-as-mobile-api/v3-0/vehicles/",             # real-time-state 等
+    "/ssp-travel-x-service/",
+    "/ssp-vehicle-control-service/ssp-vehicle-control/cmd-result/",
+    "/ssp-task-master-service/",                     # 任务大师（GET）
+    "/lcp-bff-app-api/",                             # 用户设置（GET）
+)
+
+
+def _ka_readonly(method: str, path: str) -> bool:
+    """这条请求能不能复用连接（只读、幂等）。"""
+    if not path.startswith(_KA_READONLY_PREFIXES):
+        return False
+    if method == "GET":
+        return True
+    return path.startswith("/ssp-cloud-vss-service/mobile/vss/get-batch")
 
 
 def _ka_host() -> str:

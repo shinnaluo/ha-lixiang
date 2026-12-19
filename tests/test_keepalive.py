@@ -208,3 +208,66 @@ def test_非_JSON_响应给出清晰错误(li, monkeypatch):
     with pytest.raises(li.LiApiError) as ei:
         li._http_json_ka("GET", "/p", {}, None)
     assert "不是 JSON" in str(ei.value)
+
+
+# ── 1.8.2：只读白名单（合上游 1.7.3）─────────────────────────────────
+# 白名单判断错的方向只有两种：把有副作用的写请求放进来（危险，可能重发车控），
+# 或把只读请求漏在外（只是慢）。两个方向都要钉。
+
+
+def test_白名单包含车控结果轮询(li):
+    assert li._ka_readonly("GET", li.EP_CMD_RESULT + "/abc123") is True
+
+
+def test_白名单包含任务大师列表与字典(li):
+    assert li._ka_readonly("GET", li.EP_TASK_LIST.format(vin="V")) is True
+    assert li._ka_readonly("GET", li.EP_TASK_DICT.format(vin="V")) is True
+
+
+def test_白名单绝不放进写请求(li):
+    """车控 / 任务保存 / 预约这类有副作用的请求，一条都不能复用重发。"""
+    for path in (li.EP_CMD_SEND, li.EP_TASK_SAVE.format(vin="V"),
+                 li.EP_TASK_UPDATE.format(vin="V"),
+                 li.EP_TASK_DELETE.format(vin="V", config_id="1"),
+                 li.EP_RVC_SEND, li.EP_WAKEUP):
+        assert li._ka_readonly("POST", path) is False, path
+
+
+def test_白名单_VSS批读允许_POST(li):
+    """VSS 批读是幂等读，虽是 POST 也复用（这里是最热的路径）。"""
+    assert li._ka_readonly(
+        "POST", "/ssp-cloud-vss-service/mobile/vss/get-batch") is True
+
+
+def test_白名单只放_GET_且前缀要对(li):
+    # v3-0/vehicles 下的只读 GET 放行
+    assert li._ka_readonly(
+        "GET", "/ssp-as-mobile-api/v3-0/vehicles/V/real-time-state") is True
+    # 同域的写接口（v1-0 的 *-update）既不在白名单前缀里，方法也不是 GET
+    assert li._ka_readonly(
+        "POST", "/ssp-as-mobile-api/v1-0/vehicles/charge-threshold-update") is False
+    assert li._ka_readonly("GET", "/unknown/path") is False
+
+
+def test_任务通道也吃白名单(li, monkeypatch):
+    """_signed_call_task 原来直连 urllib，任务列表 GET 也应走复用。"""
+    hit = []
+
+    def _ka(method, path, headers, body):
+        hit.append((method, path))
+        return {"ka": True}
+
+    def _no_urllib(*_a, **_k):
+        raise AssertionError("白名单命中时不该再走 urllib")
+
+    monkeypatch.setattr(li, "_http_json_ka", _ka)
+    monkeypatch.setattr(li.urllib.request, "urlopen", _no_urllib)
+    api = li.LiApiClient.__new__(li.LiApiClient)
+    api._vin = "V"
+    api._key_id = "k"
+    api._xdev = "d"
+    api._app_token = "t"
+    api._hac = b"secret"
+    path = li.EP_TASK_LIST.format(vin="V")
+    assert api._signed_call_task("GET", path, "", "bearer") == {"ka": True}
+    assert hit == [("GET", path)]
