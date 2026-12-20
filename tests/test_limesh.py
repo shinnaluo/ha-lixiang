@@ -14,6 +14,7 @@ from unittest.mock import MagicMock
 import pytest
 
 pytest.importorskip("cryptography")
+pytest.importorskip("requests")
 
 from cryptography import x509
 from cryptography.hazmat.primitives import serialization, hashes
