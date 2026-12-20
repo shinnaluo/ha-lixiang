@@ -766,6 +766,30 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         except Exception as err:  # noqa: BLE001
             _LOGGER.warning("车型功能探测异常（忽略）: %s", err)
 
+    # ★ 2026-12-21（合上游 v1.8.0）：LiMesh 实验通道装配。
+    #   缺 pynacl / 凭据损坏 / 版本不匹配时只降级成「原有通道」，
+    #   绝不能让整包因此装不上（宁可少一条实验通道）。
+    if li_api is not None:
+        try:
+            from .limesh.auth import private_path
+            from .limesh.client import MeshControl
+
+            li_api.configure_mesh(
+                MeshControl(private_path(hass, entry), vin or ""), entry)
+            entry.async_on_unload(li_api.disable_mesh_session)
+
+            _mesh_on = li_api.mesh_enabled
+
+            async def _channel_changed(_hass, _entry):
+                nonlocal _mesh_on
+                if _mesh_on != li_api.mesh_enabled:
+                    _mesh_on = li_api.mesh_enabled
+                    coordinator.async_update_listeners()
+
+            entry.async_on_unload(entry.add_update_listener(_channel_changed))
+        except Exception as err:  # noqa: BLE001
+            _LOGGER.warning("LiMesh 通道装配失败（继续用原有车控方式）: %s", err)
+
     hass.data[DOMAIN][entry.entry_id] = {
         "coordinator": coordinator, "client": client, "li_api": li_api,
         "features": features, "vehicle_config": vehicle_config,
@@ -832,11 +856,19 @@ _ALL_SERVICES: tuple[str, ...] = (
     SERVICE_GET_TASKS,
     SERVICE_UPDATE_TASK,
     SERVICE_DELETE_TASK,
+    "probe_limesh_auth",
 )
 
 
 def _async_register_services(hass: HomeAssistant) -> None:
     """注册集成服务（幂等，只在首次调用时注册）。"""
+    # ★ 2026-12-21：LiMesh 授权探针（只读检查，不发车控；内部自带幂等）
+    try:
+        from .mesh_probe import register_probe
+
+        register_probe(hass)
+    except Exception as err:  # noqa: BLE001
+        _LOGGER.debug("LiMesh 探针服务注册失败（忽略）: %s", err)
     if hass.services.has_service(DOMAIN, SERVICE_REFRESH):
         return
 
@@ -1723,6 +1755,16 @@ async def _async_entry_updated(hass: HomeAssistant, entry: ConfigEntry) -> None:
         return
     _LOGGER.info("选项已变更，重载条目 %s 使其生效", entry.entry_id[:8])
     await hass.config_entries.async_reload(entry.entry_id)
+
+
+async def async_remove_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:
+    """删除条目时一并清掉 LiMesh 官方凭据（不留孤儿 secret）。"""
+    try:
+        from .iot2_settings import settings_store
+
+        await settings_store(hass, entry).async_remove()
+    except Exception as err:  # noqa: BLE001
+        _LOGGER.debug("清理 LiMesh 凭据失败（忽略）: %s", err)
 
 
 async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:

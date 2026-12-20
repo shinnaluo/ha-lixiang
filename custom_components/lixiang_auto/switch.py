@@ -619,7 +619,7 @@ class LiCarSwitch(CoordinatorEntity, SwitchEntity):
             _job_key = ("sentinelModeSetting"
                         if self._control_type == "__SENTRY__"
                         else "remote_charge_control")
-            attrs.update(job_channel_readonly_attrs(_job_key))
+            attrs.update(job_channel_readonly_attrs(_job_key, self._api))
         if self._last_result is not None:
             attrs["last_command_result"] = self._last_result
         return attrs
@@ -662,7 +662,7 @@ class LiCarSwitch(CoordinatorEntity, SwitchEntity):
             #     否则服务端会把用户已设的预约清空。
             from .m01_state import is_m_series
 
-            if is_m_series(getattr(self, "_ability", None)):
+            if not self._api.mesh_enabled and is_m_series(getattr(self, "_ability", None)):
                 # ★ 2026-12-08：`set_charge_appointment` 是**同步 HTTP**
                 #   （li_api 内部走 urllib，超时 20s）—— 直接在事件循环里
                 #   await 会卡死整个 HA（blocking-call 告警）。
@@ -711,7 +711,7 @@ class LiCarSwitch(CoordinatorEntity, SwitchEntity):
             #      （第二遍是重复的死代码，已删）；同步调用同样改走 executor。
             from .m01_state import is_m_series
 
-            if is_m_series(getattr(self, "_ability", None)):
+            if not self._api.mesh_enabled and is_m_series(getattr(self, "_ability", None)):
                 return await self.hass.async_add_executor_job(
                     self._api.set_charge_warm, level != 0)
 

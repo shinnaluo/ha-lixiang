@@ -4,6 +4,40 @@
 
 ---
 
+## [1.8.3] — 2026-12-21
+
+合并上游 v1.8.0（`cdf25af0`，PR #157）：新增**实验性 LiMesh 车控通道**。
+
+### 加进来的
+
+- `limesh/`（SHS 握手 + boxstream 加密通道）、`ss4.py`（CSR/证书/身份解析）、
+  `mesh_probe.py`（只读授权体检服务）、`iot2_settings.py`（凭据存 HA 私有 Store）。
+- 选项流新增「车控方式」：`原有方式`（默认）/`LiMesh`；首次选 LiMesh 走独立授权
+  步骤，用当前 HA 登录会话自动换取 FAMILY → VSS → IoT2 → 车控证书。
+- 车控分发：`send_vehicle_command` / `send_command` 在 LiMesh 生效时改走新通道；
+  充电相关实体同样按通道切换（不再走会被 2009 拒的 JOB 路径）。
+- 新服务 `lixiang_auto.probe_limesh_auth`（仅管理员，不发任何车控）。
+- 删除条目时一并清除 provider secret。
+
+### 我们的加固（上游没有）
+
+- **装不上才是真事故**：装配整段 try/except —— 缺 `pynacl`、凭据损坏、版本不匹配
+  都只退化成「原有通道」并打一条 warning，绝不影响集成启动。
+- 探针服务注册同样包了 try/except（`debug` 级），不让它拖垮服务注册。
+- 卸载清理仍走本仓库统一的 `_ALL_SERVICES` 收口，探针服务一并移除。
+- 保留本仓库既有的两个后台轮询开关（选项流合并而不是覆盖）。
+
+### 依赖
+
+- `manifest.requirements` 增加 `pynacl>=1.6.2`（LiMesh 通道要 Ed25519 + secretbox）。
+  HA 首次安装会自动 pip 安装；装不上时按上面的加固自动降级。
+
+### 校验
+
+- 整包 import 冒烟通过（含 `limesh`、`ss4`、`mesh_probe`、`iot2_settings`）。
+- 新增上游用例：`tests/test_limesh.py`、`test_mesh_probe.py`、`test_iot2_settings.py`。
+- 全量 pytest 与 1.8.2 基线一致，失败项仍是环境性（本机无 git / node / bash / HA）。
+
 ## [1.8.2] — 2026-12-19
 
 合并上游 v1.7.3（`ca00b3a6`，6 个提交）。上游这批提交的性质是「参照社区 fork

@@ -156,7 +156,7 @@ class LiCarButton(CoordinatorEntity, ButtonEntity):
         attrs: dict = {"cmd_key": self._cmd_key, "cmd_data": self._cmd_data}
         # ★ 2026-10-07：JOB 通道按钮（如远程拍照 mobileVehSvm）自曝只读原因，
         #   与写入时 li_api 抛出的错误逐字一致（复用统一只读标注）。
-        attrs.update(job_channel_readonly_attrs(self._cmd_key))
+        attrs.update(job_channel_readonly_attrs(self._cmd_key, self._api))
         if self._last_result is not None:
             attrs["last_command_result"] = self._last_result
         return attrs
@@ -247,7 +247,7 @@ class LiM01ChargeButton(CoordinatorEntity, ButtonEntity):
     @property
     def extra_state_attributes(self) -> dict:
         attrs: dict = {
-            "通道": "send-command（M 系权威车控通道，非 cmd/send）",
+            "通道": "LiMesh" if self._api.mesh_enabled else "send-command（M 系权威车控通道，非 cmd/send）",
             "cmdKey": self._command_key,
         }
         if self._last_result is not None:
