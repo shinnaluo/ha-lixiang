@@ -11,10 +11,13 @@ import time
 import types
 from unittest.mock import MagicMock
 
+import pytest
+
+pytest.importorskip("cryptography")
+
 from cryptography import x509
 from cryptography.hazmat.primitives import serialization, hashes
 from cryptography.hazmat.primitives.asymmetric import ec
-import pytest
 
 from limesh import auth, client, relay
 

@@ -1,5 +1,9 @@
 """Offline tests for the two official LiMesh credential fields."""
 
+import pytest
+
+pytest.importorskip("nacl")
+
 import base64
 
 import pytest
