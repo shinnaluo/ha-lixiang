@@ -42,8 +42,8 @@ jobs:
           python-version: "3.12"
       - name: 安装依赖
         # ★ 2026-12-21：LiMesh 通道的用例需要 cryptography / pynacl
-        #   另外 limesh/auth.py 用了 requests，图标类用例要 pillow；缺了会报错/误失败。
-        run: python -m pip install --quiet pytest pyyaml requests pillow cryptography pynacl
+        #   另外 limesh/auth.py 用了 requests，图标类用例要 pillow + numpy；缺了会报错/误失败。
+        run: python -m pip install --quiet pytest pyyaml requests pillow numpy cryptography pynacl
       - name: 运行测试
         continue-on-error: true
         run: |

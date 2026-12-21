@@ -21,20 +21,21 @@
 from __future__ import annotations
 
 import json
-import shutil
-
-import pytest
-
-# ★ 2026-12-21：用例用 bash 跑真实发布脚本，而脚本会调 gh CLI；
-#   CI 上 PATH 被换成假 bin（无 gh）→ 必然失败，故缺条件时跳过。
-pytestmark = pytest.mark.skipif(
-    not (shutil.which("bash") and shutil.which("gh")),
-    reason="需要 bash 与 gh CLI（模拟发布的端到端用例）")
 import os
 import re
+import shutil
 import stat
 import subprocess
 from pathlib import Path
+
+import pytest
+
+# ★ 2026-12-21：用例把 PATH 换成只含假 git/curl 的临时目录，天然依赖作者本机
+#   完整工具链（gh、bash 等），在 CI 里无法成立 → 默认跳过；
+#   本地要跑这套端到端用例请设 LI_RELEASE_E2E=1。
+pytestmark = pytest.mark.skipif(
+    os.environ.get("LI_RELEASE_E2E") != "1" or shutil.which("bash") is None,
+    reason="模拟发布的端到端用例：需 bash，且本地设 LI_RELEASE_E2E=1 才执行")
 
 ROOT = Path(__file__).resolve().parent.parent
 SCRIPT = ROOT / "scripts" / "li-release.sh"
