@@ -4,6 +4,55 @@
 
 ---
 
+## [1.8.5] — 2026-12-22
+
+合并上游 `cdf25af0 → 60266fb1`（42 个提交 / 36 个文件，含 #160–#172）。
+这批提交把 LiMesh 从"能连上"推进到"能用它改设置"，并纠正了**通道分流**这个关键设计。
+
+### 合并进来的（上游）
+
+- **通道分流改为与 App 前台一致**：先看 M 系（走权威 `send-command`），
+  再对 **JOB 类命令**（哨兵 / 远程拍照 / 推流 / 充电控制 / 充电上限 / 预约充电 /
+  电池保温 / 充电模式 / 场景模式等）走 LiMesh，**其余命令（空调、座椅、车窗、锁车、
+  后备箱…）仍走 HTTP `cmd/send`**。此前"mesh 开启即全接管"会让 AC / 锁车拿到 2001。
+- **LiMesh 移动端设置**（新增 `mesh_settings.py` + `charge_limit.py`）：充电上限
+  （按车型 + OTA 判断，写完回读信号确认，提交期间拒绝重复提交）、预约充电开关、
+  预约起止时间、充电模式、电池保温、哨兵模式、远程拍照。
+- **X 系（L / i / X）启用 LiMesh 后新增「开始充电 / 停止充电」按钮**（`button.py`）。
+- **GNS 网关自动查询**（新增 `limesh/gns.py`）：按 APK 的方式查 `icn-gns` 网关，
+  提高 LiMesh 连通率；网关结果缓存到私有目录，删除条目时清掉。
+- **前备箱极性**（新增 `frunk_polarity.py`）：按车型修正开/关极性。
+- **各 scope token 按 `expires_in` 动态刷新**（原先固定 780 秒，MMS 短令牌会过期后持续 500），
+  零值不缓存；主 Bearer 续期后同步 `_app_token`（修"续期后仍发旧 token → 登录已过期"）。
+- **路由通道回执等待**：去掉 8 秒截断（充电 / 哨兵按 40 秒、拍照 120 秒等完整回执），
+  兼容 `_jobList_` 历史与 keepalive `ping` 消息，哨兵确认接受 `1` 与 `2`。
+- **失败原因不再只有一个数字**：`LiCommandError.detail` 独立承载车辆返回的 `msg`，
+  `label_command_error` 重建错误时保留 `detail`；L6 实测问题（sync history / 哨兵确认 /
+  通道分流）一并修掉。
+- `_JOB_CHANNEL_COMMANDS` 补 `remote_ai_open` / `remote_ai_close`；M 系判据统一为
+  `m01_state.is_m_series`，`li_api._ability` 在 try 外挂载（探测失败也置 `None`）。
+
+### 本 fork 的加固（合并时保留 / 回填）
+
+- **签名错误自愈冷却初值**（1.8.4 的修复）继续保留：`_sig_recover_ts` 为 0.0 时不做冷却判定。
+- **keep-alive 白名单补回任务大师的两个只读 GET**（`my-task-by-vin` / `condition-and-value`）：
+  上游白名单只有 VSS / MMS / travel / cmd-result，任务轮询会退回每次新建 TLS。
+- **同步端点一律走 executor**：`set_charge_appointment` / `set_charge_warm` 是同步 HTTP，
+  原来直接在事件循环里 `await` 会卡住 HA（blocking-call 告警）；顺手删掉重复的死分支。
+- **`_unrecorded_attributes`**：开关实体上写死的协议说明（`cmd_data_*` / 实车验证等）
+  不再逐轮写进 recorder 历史库。
+- **401 提示**：`label_command_error` 仍把 `HTTP 401 {"status":401,...}` 换成可执行说明
+  （重载集成 / 重启 HA / 确认是否车主），原始报文留在括号里；上游在 raise 点已给过时不重复叠加。
+- **后台轮询开关**（任务大师 / 通知轮询）与 `_ALL_SERVICES` 收口、前端卡片注入等本仓库结构不变。
+- 新增/更新的上游用例全量收下（`test_charge_limit_mesh`、`test_limesh_gns` 等），
+  `test_limesh` 加 `importorskip`，`test_keepalive` 按上游内联实现重写断言（契约不变）。
+
+### 校验
+
+- 整包 import 冒烟通过；本机 pytest 2510 passed / 22 skipped，
+  失败项只剩环境性（本机无 bash / git）。
+- LiMesh 关闭时行为与 1.8.4 一致，升级不需要改配置。
+
 ## [1.8.4] — 2026-12-21
 
 修一个"只在特定时刻出现"的自愈失效，并把 CI 的噪声红灯清干净。

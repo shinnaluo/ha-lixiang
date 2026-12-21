@@ -385,9 +385,9 @@ class LiCarSwitch(CoordinatorEntity, SwitchEntity):
     """理想车控开关（座椅/方向盘加热通风）."""
 
     _attr_has_entity_name = True
-    # ★ 2026-12-08：下面这些属性是写死的协议说明（cmd_data_* / 实车验证…），
+    # ★ 2026-12-08（本 fork）：下面这些属性是写死的协议说明（cmd_data_* / 实车验证…），
     #   每轮都随 state 写进历史库纯属浪费 —— 保留在 state 里给卡片看，
-    #   但不落库。
+    #   但不落库（recorder 跳过）。
     _unrecorded_attributes = frozenset({
         "cmd_key", "control_type", "cmd_data_协议", "cmd_data_来源",
         "实车验证", "状态语义", "上报时间",
@@ -400,7 +400,6 @@ class LiCarSwitch(CoordinatorEntity, SwitchEntity):
         self._api = li_api
         self._state_key = state_key
         self._control_type = control_type
-        self._ability = ability
         self._ability = ability
         self._attr_name = name
         self._attr_icon = icon
@@ -653,6 +652,12 @@ class LiCarSwitch(CoordinatorEntity, SwitchEntity):
           ⚠️ 历史错误：曾用 remote_charging_start/stop 作为 cmdKey
              （这两个不存在）→ 返回 2009。已于 2026-09-24 修正。
         """
+        if self._control_type in ("__SCHEDULED__", "__INSULATION__", "__SENTRY__") and getattr(self._api, "mesh_enabled", False):
+            from .mesh_settings import apply_setting
+
+            await apply_setting(self, self._state_key, str(int(level != 0)))
+            return
+
         if self._control_type == "__SCHEDULED__":
             # ★ 预约充电开关 —— **M 系分派**（理想ONE 专属，2026-10-18）
             #   权威依据：官方 M 系 NetApiConst.chargeAppointmentUpdate
@@ -663,7 +668,7 @@ class LiCarSwitch(CoordinatorEntity, SwitchEntity):
             from .m01_state import is_m_series
 
             if not self._api.mesh_enabled and is_m_series(getattr(self, "_ability", None)):
-                # ★ 2026-12-08：`set_charge_appointment` 是**同步 HTTP**
+                # ★ 2026-12-08（本 fork）：`set_charge_appointment` 是**同步 HTTP**
                 #   （li_api 内部走 urllib，超时 20s）—— 直接在事件循环里
                 #   await 会卡死整个 HA（blocking-call 告警）。
                 #   与下面的 send_command 一样必须丢 executor。
@@ -707,8 +712,9 @@ class LiCarSwitch(CoordinatorEntity, SwitchEntity):
             #     cmdKey=remote_charge_control + controlType='2'（走 JOB，
             #     HTTP 必 2009 —— 我们 2026-09 已实测）。
             #
-            #   ★ 2026-12-08：本分支原来把同一段 is_m_series 判定写了两遍
-            #      （第二遍是重复的死代码，已删）；同步调用同样改走 executor。
+            #   ★ 2026-12-08（本 fork）：本分支原来把同一段 is_m_series 判定
+            #     写了两遍（第二遍是重复的死代码，已删）；同步调用同样改走
+            #     executor（否则 20s 阻塞事件循环）。
             from .m01_state import is_m_series
 
             if not self._api.mesh_enabled and is_m_series(getattr(self, "_ability", None)):

@@ -2,7 +2,7 @@
 
 认证链 (全部经真实请求验证, 见 docs/实时状态打通_20260906.md):
   1. PAKE 密码登录 (pake_login) → 会话 sso_token cookie (13天) + 主Bearer + refresh_token
-  2. 会话 cookie POST /api/auth (response_type=token) → 各服务 scope token (15分钟)
+  2. 会话 cookie POST /api/auth (response_type=token) → 各服务 scope token (有效期由 expires_in 指定)
      注意: 裸 Bearer 换不了 scope token (login_required), 必须带登录会话 cookie;
      refresh_token 续期不会重新种 cookie, 故密码是唯一的长期免维护凭据。
     ★ 2026-10-10：据此把恢复分成两档 ——
@@ -21,10 +21,8 @@ import base64
 from datetime import datetime
 import hashlib
 import hmac
-import http.client
 import json
 import logging
-import threading
 import time
 import urllib.error
 import urllib.parse
@@ -71,6 +69,11 @@ AUD_VSS = "1j0vgTqagJUHuT6nLmbTGx"
 AUD_SERVICE_CARD = "26FehzsHlrllCSaqI9bFYG"
 SCOPE_VSS = "vss:get-batch"
 SCOPE_CARD = "login offline_access"
+
+# 缺少有效期时按实测最短的 MMS / LCP BFF 有效期估算。
+_DEFAULT_SCOPE_TOKEN_TTL_SECONDS = 300
+_SCOPE_TOKEN_CACHE_RATIO = 0.9
+_MAX_EXPIRES_IN_DIGITS = 10
 
 # ---------- 车控双 token (2026-09-22 实测打通) ----------
 # cmd/send 需要【两个】token, 缺一不可:
@@ -602,6 +605,12 @@ _JOB_CHANNEL_COMMANDS = frozenset({
     "MoveOffModify",
     "ReserveFridgeData",              # 冰箱预约
     "sceneModeCtrl",                  # 场景模式
+    # ---- 年卡 AI 开关（CarKeyAIStatusAndInteractive → metaJobService）----
+    #   App: XVehicleJobHelper.remoteVehAISwitch("remote_ai_open"/"remote_ai_close")
+    #   + commandDestParamsMap: CarKeyAIStatusAndInteractiveOpen/Close →
+    #     mob.metaJobService.CarKeyAIStatusAndInteractive
+    "remote_ai_open",
+    "remote_ai_close",
 })
 # ⚠️ 历史误判记录（2026-10-07 修正）：
 #   本表注释曾把 sentinelModeSetting 与 "remoteVehSvm" 列为「HTTP 实测能用」
@@ -682,11 +691,14 @@ class LiCommandError(LiApiError):
     """车控命令执行失败 (含服务端 resultCode / pushState)."""
 
     def __init__(self, message: str, *, request_id: str = "",
-                 result_code: int | None = None, push_state: int | None = None) -> None:
+                 result_code: int | None = None, push_state: int | None = None,
+                 detail: str = "") -> None:
         super().__init__(message)
         self.request_id = request_id
         self.result_code = result_code
         self.push_state = push_state
+        # 车辆返回的原因（如「车辆已启动，不支持远程拍照」）——不进入 str()
+        self.detail = detail
 
 
 def label_command_error(label: str, err: BaseException) -> BaseException:
@@ -711,27 +723,39 @@ def label_command_error(label: str, err: BaseException) -> BaseException:
     这里只做「实体名 + 原始错误」的拼接，并**保留 result_code/push_state**
     （自动化里常用它们做判断，不能因为换了个消息就丢掉）。
     """
-    if _is_unauthorized(err):
-        # ★ 2026-12-09：401 原文是 `HTTP 401 {"status":401,"path":...}`，
-        #   用户看不出该做什么。这里换成可执行的说明，原始报文留在括号里。
-        _tip = ("车控被服务端拒绝（HTTP 401）。读数据正常、只有车控被拒时，"
-                "一般是车控会话失效 —— 重载集成或重启 HA 后再试；"
-                "若仍然拒绝，请确认手机 App 里当前账号仍是该车车主")
-        _prefix = f"{label}：" if label else ""
-        return LiApiError(f"{_prefix}{_tip}（原始：{err}）")
     if not label:
         return err
     msg = f"{label}：{err}"
+    if _is_unauthorized(err) and "重载集成" not in msg:
+        # ★ 2026-12-09（本 fork 保留）：401 原文是 `HTTP 401 {"status":401,...}`，
+        #   用户看不出该做什么。这里换成可执行的说明，原始报文留在括号里。
+        #   （上游在 send_command 的 raise 点也给了同款提示；那里已给过时
+        #   上面 `"重载集成" not in msg` 会让本分支直接跳过，不重复叠加。）
+        _tip = ("车控被服务端拒绝（HTTP 401）。读数据正常、只有车控被拒时，"
+                "一般是车控会话失效 —— 重载集成或重启 HA 后再试；"
+                "若仍然拒绝，请确认手机 App 里当前账号仍是该车车主")
+        try:
+            return type(err)(f"{label}：{_tip}（原始：{err}）")
+        except Exception:  # noqa: BLE001 —— 子类签名不接受单参数
+            return LiApiError(f"{label}：{_tip}（原始：{err}）")
     if isinstance(err, LiCommandError):
+        detail = getattr(err, "detail", "")
         try:
             return type(err)(msg, request_id=err.request_id,
                              result_code=err.result_code,
-                             push_state=err.push_state)
+                             push_state=err.push_state,
+                             detail=detail)
         except Exception:  # noqa: BLE001
             # 子类构造签名不同 → 退化为基类，但仍保留关键字段
-            return LiCommandError(msg, request_id=err.request_id,
-                                  result_code=err.result_code,
-                                  push_state=err.push_state)
+            try:
+                return LiCommandError(msg, request_id=err.request_id,
+                                      result_code=err.result_code,
+                                      push_state=err.push_state,
+                                      detail=detail)
+            except TypeError:
+                return LiCommandError(msg, request_id=err.request_id,
+                                      result_code=err.result_code,
+                                      push_state=err.push_state)
     return err
 
 
@@ -758,6 +782,96 @@ class _TokenExpired(TokenExpired):
     ★ 2026-09-23：改为继承 policy.TokenExpired（结构化异常）。
       名字保留，避免改动所有调用点。
     """
+
+
+# ── 只读接口 keep-alive（2026-12-17，省掉每轮 TLS 握手）──────────────────────
+#   背景：VSS 轮询 / 通知列表 / 实时状态 / travel 都是「幂等只读」，
+#   之前每次 urllib.request.urlopen 都新建 TLS 连接；一天约 4300 次握手。
+#   这里用线程局部 http.client.HTTPSConnection 复用连接。
+#   · 仅对这些只读方法启用（见 _KA_READONLY_PREFIXES 白名单）
+#   · 任何连接层异常 → 关闭缓存连接并【回退到原 urllib 路径】（最差回到现状）
+#   · 响应 `Connection: close` 或 HTTP>=400 → 丢连接（下次重新建）
+#   · 车控/命令类 POST 不走这里（防止重试时重复下发）
+import http.client as _http_client
+import threading as _threading
+
+_KA_TLS = _threading.local()
+
+# 只读路径白名单（幂等 GET / VSS 批读 POST）
+_KA_READONLY_PREFIXES = (
+    "/ssp-cloud-vss-service/mobile/vss/get-batch",
+    "/mms-api/",
+    "/ssp-as-mobile-api/v3-0/vehicles/",
+    "/ssp-travel-x-service/",
+    "/ssp-vehicle-control-service/ssp-vehicle-control/cmd-result/",
+    # ★ 2026-12-08（本 fork 回填）：任务大师的两个**只读** GET（列表 / 字典）。
+    #   它们每 10 分钟轮询一次，走 keep-alive 可省掉每次新建 TLS（Ha 常年运行）。
+    #   写操作是别的子路径（save / update-task / delete）且为 POST，
+    #   前缀不匹配 + 方法不是 GET → 永不进复用路径（避免重发写请求）。
+    "/ssp-task-master-service/v1/task-config/mob/my-task-by-vin/",
+    "/ssp-task-master-service/v1/task-basic/mob/condition-and-action/",
+)
+
+
+def _ka_allowed(method: str, path: str) -> bool:
+    if not path.startswith(_KA_READONLY_PREFIXES):
+        return False
+    # 只读：GET，或 vss get-batch 的 POST（幂等批读，非命令下发）
+    if method == "GET":
+        return True
+    return path.startswith("/ssp-cloud-vss-service/mobile/vss/get-batch")
+
+
+def _ka_drop() -> None:
+    conn = getattr(_KA_TLS, "conn", None)
+    if conn is not None:
+        try:
+            conn.close()
+        except Exception:  # noqa: BLE001
+            pass
+    _KA_TLS.conn = None
+
+
+def _ka_json(method: str, path: str, headers: dict, body: str) -> dict:
+    """用 keep-alive 连接发一次 JSON 请求（只读白名单用）。
+
+    抛 LiApiError 的形状与 urllib 路径保持一致：`HTTP {code} ...`。
+    连接层异常会抛 OSError/HTTPException → 调用方回退到 urllib。
+    """
+    host_url = API_APP
+    if "://" in host_url:
+        host = host_url.split("://", 1)[1]
+    else:
+        host = host_url
+    conn = getattr(_KA_TLS, "conn", None)
+    if conn is None:
+        conn = _http_client.HTTPSConnection(host, timeout=20, context=_ssl_ctx())
+        _KA_TLS.conn = conn
+    hdrs = dict(headers)
+    hdrs["Connection"] = "keep-alive"
+    payload = body.encode() if body else None
+    try:
+        conn.request(method, path, body=payload, headers=hdrs)
+        resp = conn.getresponse()
+        raw = resp.read()
+        status = resp.status
+        close = resp.will_close
+    except Exception:
+        _ka_drop()
+        raise  # 连接层异常 → 调用方回退 urllib
+    if close:
+        _ka_drop()
+    if status >= 400:
+        # 与 urllib 路径的 HTTPError 文本对齐（上层用 "400"/"HTTP 401" 判错）
+        try:
+            text = raw.decode()[:200]
+        except Exception:  # noqa: BLE001
+            text = ""
+        raise LiApiError(f"{method} {path}: HTTP {status} {text}")
+    try:
+        return json.loads(raw.decode())
+    except Exception as err:  # noqa: BLE001
+        raise LiApiError(f"{method} {path}: invalid JSON ({err})") from err
 
 
 class LiApiClient:
@@ -806,11 +920,7 @@ class LiApiClient:
         self._identity_source = (
             str(identity_source) if identity_source is not None else "")
         self._identity_dirty = False      # 身份有变更待回写 entry
-        # ★ 2026-12-21：冷却时间戳用 0.0 表示「从未自愈过」。
-        #   注意不能用 time.monotonic() 做初值 —— 它从开机起算，
-        #   开机不足 10 分钟的机器上 (now - ts) < 600 会恒成立，
-        #   导致首次签名错误自愈被静默跳过（CI 新 runner 上实测复现）。
-        self._sig_recover_ts = 0.0        # 0.0 = 未自愈过（见 _recover_signature_error）
+        self._sig_recover_ts = 0.0        # 签名错误自愈的冷却时间戳
         self._app_token = str(app_token) if app_token is not None else ""
         # ★ 2026-10-18：缓存最近一帧信号，供「预约充电开关」这类需要
         #   "读当前模式/时间 → 只改开关位" 的同步写接口使用
@@ -901,8 +1011,10 @@ class LiApiClient:
         返回 True 表示状态已变（调用方可重试请求一次）。
         """
         now = time.monotonic()
-        # 0.0 表示从未自愈过：此时不做冷却判定（开机时间短的机器上
-        # monotonic() 本身就小于冷却窗口，会把首次自愈误挡掉）。
+        # ★ 2026-12-09（本 fork 修复）：`_sig_recover_ts` 初值是 0.0，而
+        #   monotonic() 从开机起算 —— HA 开机不足 10 分钟时 (now - 0) 恒小于
+        #   冷却期，判断恒真 → 首次签名自愈被静默跳过（表现为「刚重启 HA
+        #   那十几分钟 401 刷不出来、也不自动重登」）。0.0 视为「从未自愈」。
         if self._sig_recover_ts and (now - self._sig_recover_ts) < self.SIG_RECOVER_COOLDOWN:
             return False
         self._sig_recover_ts = now
@@ -1041,7 +1153,7 @@ class LiApiClient:
         self._login()
         return self._cli
 
-    def _exchange(self, scope: str, audience: str) -> str:
+    def _exchange(self, scope: str, audience: str) -> tuple[str, float]:
         """用登录会话 cookie 换 scope token (response_type=token).
 
         ★ 2026-10-10 client 参数回退（实测对照矩阵 B/D ✅ vs A/C ❌）：
@@ -1078,12 +1190,13 @@ class LiApiClient:
         raise last_err if last_err else LiApiError(f"换 token 失败 ({scope})")
 
     def _do_exchange(self, cli, client_key: str,
-                     scope: str, audience: str) -> str:
+                     scope: str, audience: str) -> tuple[str, float]:
         """单次 /api/auth 换取（client 参数由 client_key 指定，失败抛 LiApiError）。"""
         # ★ client_id/redirect_uri：lixiang=主 App，livis=理想同学独立 client
         client_id, _, redirect_uri = (
             APP_LOGIN_PARAMS.get(client_key) or APP_LOGIN_PARAMS["lixiang"]
         )
+        started = time.monotonic()
         r = cli._sess.post(
             f"{BASE_ID}/api/auth",
             data={
@@ -1184,15 +1297,20 @@ class LiApiClient:
             _LOGGER.debug("换token成功 grant参数: scope=%s aud=%s keys=%s",
                           params.get("scope", "?"), params.get("audience", "?"),
                           sorted(params.keys()))
-        return tok
+        # 显式返回 0 时不缓存。仅在缺失或格式异常时使用默认值。
+        raw = params.get("expires_in", "")
+        lifetime = _DEFAULT_SCOPE_TOKEN_TTL_SECONDS
+        if raw.isascii() and raw.isdecimal() and len(raw) <= _MAX_EXPIRES_IN_DIGITS:
+            lifetime = int(raw)
+        return tok, started + lifetime * _SCOPE_TOKEN_CACHE_RATIO
 
-    def _get_scoped(self, name: str, scope: str, audience: str, ttl: int = 780) -> str:
-        """scope token 缓存获取 (默认提前 2 分钟过期; 失效自动重登一次)."""
+    def _get_scoped(self, name: str, scope: str, audience: str) -> str:
+        """scope token 缓存获取 (按 expires_in 提前刷新，仅会话失效时重登一次)."""
         ent = self._tokens.get(name)
         if ent and ent[1] > time.monotonic():
             return ent[0]
         try:
-            tok = self._exchange(scope, audience)
+            tok, refresh_at = self._exchange(scope, audience)
         except LiApiError as err:
             # ★ 2026-10-08：scope 被策略拒绝 ≠ 会话失效 —— 重登不仅修不了，
             #   还会因 _login() 内的 _tokens.clear() 形成「每分钟重登+清缓存」
@@ -1207,10 +1325,11 @@ class LiApiClient:
                 _LOGGER.info("会话失效, 重新登录 (%s)", name)
                 self._cli = None
                 self._login()
-                tok = self._exchange(scope, audience)
+                tok, refresh_at = self._exchange(scope, audience)
             else:
                 raise
-        self._tokens[name] = (tok, time.monotonic() + ttl)
+        if refresh_at > time.monotonic():
+            self._tokens[name] = (tok, refresh_at)
         return tok
 
     # ---------- 车控双 token ----------
@@ -1226,7 +1345,7 @@ class LiApiClient:
         if self._use_send_command_channel():
             try:
                 return self._get_scoped(
-                    "mesh_full", SCOPE_MESH_FULL, AUD_MESH, ttl=780)
+                    "mesh_full", SCOPE_MESH_FULL, AUD_MESH)
             except Exception as err:  # noqa: BLE001
                 # ★★ 2026-10-19 兜底（重要）：
                 #   send-command 与 real-time-state 同属 `/ssp-as-mobile-api/v3-0/`
@@ -1238,14 +1357,14 @@ class LiApiClient:
                     "MESH(完整五件套) 换取失败(%s)，退回主 Bearer 试 send-command",
                     type(err).__name__)
                 return self._travel_bearer()
-        return self._get_scoped("mesh", SCOPE_MESH, AUD_MESH, ttl=780)
+        return self._get_scoped("mesh", SCOPE_MESH, AUD_MESH)
 
     def _get_vat_token(self) -> str:
-        """VAT token: cmd/send 的 body.token 字段 (JWT, ~20h)。
+        """VAT token: cmd/send 的 body.token 字段 (JWT)。
 
         scope 必须按 remoteVeh<Cmd>:<VIN> 逐条列出。
         """
-        return self._get_scoped("vat", vat_scope(self._vin), AUD_VAT, ttl=19 * 3600)
+        return self._get_scoped("vat", vat_scope(self._vin), AUD_VAT)
 
     def invalidate_tokens(self) -> None:
         """清空 token 缓存 (强制下次重新换取)."""
@@ -1253,31 +1372,39 @@ class LiApiClient:
 
     # ---------- x-chj 签名请求 ----------
 
-    def _signed_call(self, method: str, path: str, body: str, bearer: str,
-                     keepalive: bool = False) -> dict:
+    def _signed_call(self, method: str, path: str, body: str, bearer: str) -> dict:
         """签名调用。★ 2026-10-10：签名错误（100005）时自愈并重试一次。
 
         自愈会把客户端身份换成本设备派生身份（_recover_signature_error），
         因为身份是客户端级共享状态，所以只要任一签名调用触发自愈，
         其余通道（任务大师 / travel）随之受益。
-
-        ★ 2026-12-09：`keepalive=True` 走连接复用（见 _http_json_ka）。
-          只给【幂等的只读接口】用（VSS 批量读 / 通知列表 / 任务列表）——
-          车控这类有副作用的 POST 一律走原路径，绝不重发。
         """
         try:
-            resp = self._signed_call_raw(method, path, body, bearer, keepalive)
+            resp = self._signed_call_raw(method, path, body, bearer)
         except LiApiError as err:
             if is_signature_error(err) and self._recover_signature_error():
-                return self._signed_call_raw(method, path, body, bearer, keepalive)
+                return self._signed_call_raw(method, path, body, bearer)
             raise
         # 100005 也可能以 HTTP 200 + {"code":100005} 返回（不抛异常）
         if is_signature_error(resp) and self._recover_signature_error():
-            return self._signed_call_raw(method, path, body, bearer, keepalive)
+            return self._signed_call_raw(method, path, body, bearer)
         return resp
 
-    def _signed_call_raw(self, method: str, path: str, body: str, bearer: str,
-                         keepalive: bool = False) -> dict:
+    def get_vehicle_gns(self, vin, timeout):
+        """Read the current vehicle's gateway without renewal or login fallback.
+
+        The App's GET_GNS request always carries its built-in app-level token,
+        so there is no user-configurable GNS token.
+        """
+        from .const import EP_ICN_GNS, GNS_APP_TOKEN
+
+        if self._mesh_closed or not self.mesh_enabled or self._vin != vin:
+            raise ValueError("LiMesh session changed")
+        path = EP_ICN_GNS.format(vin=urllib.parse.quote(vin, safe=""))
+        path += "?" + urllib.parse.urlencode({"token": GNS_APP_TOKEN})
+        return self._signed_call_raw("GET", path, "", self._main_bearer, gns_timeout=timeout)
+
+    def _signed_call_raw(self, method: str, path: str, body: str, bearer: str, *, gns_timeout=None) -> dict:
         ts = str(int(time.time() * 1000))
         nonce = str(uuid.uuid4())
         if body:
@@ -1302,13 +1429,31 @@ class LiApiClient:
             "Authorization": f"Bearer {bearer}",
             "User-Agent": f"m01/{SIGN_APP_VERSION} (iPad; iOS 16.7.12; Scale/2.00)",
         }
-        if keepalive or _ka_readonly(method, path):
-            # ★ 2026-12-09：复用连接（少一次 TCP+TLS 握手）。失败自动退回下面的
-            #   urllib 路径，错误语义与之前完全一致。
-            # ★ 2026-12-19：再加只读白名单 —— cmd-result 轮询（车控结果每 1~2 秒
-            #   拉一次）、任务大师列表、用户设置这些 GET 也一并复用。
-            return _http_json_ka(method, path, headers,
-                                 body.encode() if body else None)
+        if gns_timeout is not None:
+            # Single GET, no redirects or login refresh. Keep the query out of logs.
+            conn = _http_client.HTTPSConnection(
+                urllib.parse.urlsplit(API_APP).hostname, timeout=gns_timeout, context=_ssl_ctx()
+            )
+            try:
+                conn.request("GET", path, headers=headers)
+                reply = conn.getresponse()
+                if reply.status != 200:
+                    raise ValueError("GNS unavailable")
+                raw = reply.read(262145)
+                if len(raw) > 262144:
+                    raise ValueError("GNS response too large")
+                return json.loads(raw)
+            finally:
+                conn.close()
+        # ★ 2026-12-17：只读白名单（vss get-batch 等）走 keep-alive；
+        #   连接层异常自动回退 urllib（最差回到原路径）。
+        if _ka_allowed(method, path):
+            try:
+                return _ka_json(method, path, headers, body)
+            except LiApiError:
+                raise  # 业务/HTTP 错误直接上抛（如 HTTP 401 → 上层重试）
+            except Exception:  # noqa: BLE001  连接层异常 → 回退
+                pass
         req = urllib.request.Request(
             API_APP + path, method=method,
             headers=headers, data=body.encode() if body else None)
@@ -1360,9 +1505,14 @@ class LiApiClient:
             "Authorization": f"Bearer {bearer}",
             "User-Agent": TASK_UA,
         }
-        if _ka_readonly(method, path):
-            return _http_json_ka(method, path, headers,
-                                 body.encode() if body else None)
+        # ★ 2026-12-17：只读白名单（任务大师 GET 等）走 keep-alive，异常回退 urllib
+        if _ka_allowed(method, path):
+            try:
+                return _ka_json(method, path, headers, body)
+            except LiApiError:
+                raise
+            except Exception:  # noqa: BLE001
+                pass
         req = urllib.request.Request(
             API_APP + path, method=method,
             headers=headers, data=body.encode() if body else None)
@@ -1398,8 +1548,7 @@ class LiApiClient:
     _TRAVEL_AL = "zh-CN,en-AS;q=0.9"
     _TRAVEL_META = '{"code":102004, "language":"zh"}'
 
-    def _signed_call_travel(self, method: str, path: str, body: str, bearer: str,
-                            keepalive: bool = False) -> dict:
+    def _signed_call_travel(self, method: str, path: str, body: str, bearer: str) -> dict:
         """travel 接口专用：用 App 头 + 同步重算签名。
 
         签名覆盖 Accept / Content-Language，所以这两个值变了必须一起改签名数据。
@@ -1441,11 +1590,14 @@ class LiApiClient:
             "accept": self._TRAVEL_ACCEPT,
             "Authorization": f"Bearer {bearer}",
         }
-        if keepalive or _ka_readonly(method, path):
-            # ★ 2026-12-09：M 系每轮一次 real-time-state，也复用连接省握手；
-            #   只读 GET 用，出任何连接层异常都会自动回退 urllib 原路径。
-            return _http_json_ka(method, path, headers,
-                                 body.encode() if body else None)
+        # ★ 2026-12-17：只读白名单（travel / real-time-state GET）走 keep-alive
+        if _ka_allowed(method, path):
+            try:
+                return _ka_json(method, path, headers, body)
+            except LiApiError:
+                raise
+            except Exception:  # noqa: BLE001
+                pass
         req = urllib.request.Request(API_APP + path, method=method, headers=headers,
                                      data=body.encode() if body else None)
 
@@ -1468,13 +1620,129 @@ class LiApiClient:
           这些车型 `vss:get-batch` 恒返 `access_denied`，只能走这条。
         """
         path = f"/ssp-as-mobile-api/v3-0/vehicles/{self._vin}/real-time-state"
-        r = self._signed_call_travel("GET", path, "", self._travel_bearer(),
-                                    keepalive=True)
+        r = self._signed_call_travel("GET", path, "", self._travel_bearer())
         # ★ 2026-10-19：缓存最近一帧，供车型判据使用。
         #   M 系响应的顶层字段是【只有 M 系才有】的车型指纹 ⇒ 事实判据，
         #   不依赖取不到的 modelId / platform。
         self._last_rts = (r or {}).get("data") or {}
         return self._last_rts
+
+    def probe_send_command(self) -> dict:
+        """★ 2026-10-19：M 系车控通道探测（**不会动到车**）。
+
+        手法：用【一定不存在】的 cmdKey 调 send-command：
+          · 返回「命令不存在」类错误 → **通道本身通了**（只是 cmdKey 不对）→ 换键即可
+          · 返回 100035 / access_denied     → **入口就拒** → 得换授权方式
+        两者区分开，就能确定「改 cmdKey」还是「改授权」，不必盲改。
+
+        ★ 为什么安全：__PROBE__ 这个 cmdKey 在服务端不存在，
+          服务端不会执行任何动作，只返回错误 —— 车辆不会有反应。
+
+        同时探测 M 系官方 cmdKey 里**最无害**的一条（remote_veh_search 寻车），
+        但**只取返回码不下发结果**（poll=False）。
+        """
+        out: dict = {"vin": self._vin, "platform": None, "probes": []}
+        try:
+            vs = self.get_vehicles() or []
+            for v in vs:
+                if str(v.get("vin") or "") == self._vin:
+                    out["platform"] = v.get("vehicleType")
+                    out["modelId"] = v.get("modelId")
+                    break
+        except Exception:  # noqa: BLE001
+            pass
+        for key, note in (("__PROBE_NOT_EXIST__", "不存在的键（安全）"),
+                          ("remote_veh_search", "M 系官方：获取车辆位置")):
+            try:
+                r = self.send_vehicle_command(key, {}, poll=False)
+                out["probes"].append({"cmdKey": key, "note": note,
+                                      "ok": r.get("ok"),
+                                      "resultCode": r.get("resultCode"),
+                                      "msg": str(r.get("msg"))[:120],
+                                      "raw": json.dumps(r.get("raw"),
+                                                        ensure_ascii=False)[:220]})
+            except Exception as err:  # noqa: BLE001
+                out["probes"].append({"cmdKey": key, "note": note,
+                                      "error": f"{type(err).__name__}: {str(err)[:160]}"})
+        return out
+
+    def probe_send_command(self) -> dict:
+        """★ 2026-10-19：M 系车控通道探测（**不会动到车**）。
+
+        手法：用【一定不存在】的 cmdKey 调 send-command：
+          · 返回「命令不存在」类错误 → **通道本身通了**（只是 cmdKey 不对）→ 换键即可
+          · 返回 100035 / access_denied     → **入口就拒** → 得换授权方式
+        两者区分开，就能确定「改 cmdKey」还是「改授权」，不必盲改。
+
+        ★ 为什么安全：__PROBE__ 这个 cmdKey 在服务端不存在，
+          服务端不会执行任何动作，只返回错误 —— 车辆不会有反应。
+
+        同时探测 M 系官方 cmdKey 里**最无害**的一条（remote_veh_search 寻车），
+        但**只取返回码不下发结果**（poll=False）。
+        """
+        out: dict = {"vin": self._vin, "platform": None, "probes": []}
+        try:
+            vs = self.get_vehicles() or []
+            for v in vs:
+                if str(v.get("vin") or "") == self._vin:
+                    out["platform"] = v.get("vehicleType")
+                    out["modelId"] = v.get("modelId")
+                    break
+        except Exception:  # noqa: BLE001
+            pass
+        for key, note in (("__PROBE_NOT_EXIST__", "不存在的键（安全）"),
+                          ("remote_veh_search", "M 系官方：获取车辆位置")):
+            try:
+                r = self.send_vehicle_command(key, {}, poll=False)
+                out["probes"].append({"cmdKey": key, "note": note,
+                                      "ok": r.get("ok"),
+                                      "resultCode": r.get("resultCode"),
+                                      "msg": str(r.get("msg"))[:120],
+                                      "raw": json.dumps(r.get("raw"),
+                                                        ensure_ascii=False)[:220]})
+            except Exception as err:  # noqa: BLE001
+                out["probes"].append({"cmdKey": key, "note": note,
+                                      "error": f"{type(err).__name__}: {str(err)[:160]}"})
+        return out
+
+    def probe_send_command(self) -> dict:
+        """★ 2026-10-19：M 系车控通道探测（**不会动到车**）。
+
+        手法：用【一定不存在】的 cmdKey 调 send-command：
+          · 返回「命令不存在」类错误 → **通道本身通了**（只是 cmdKey 不对）→ 换键即可
+          · 返回 100035 / access_denied     → **入口就拒** → 得换授权方式
+        两者区分开，就能确定「改 cmdKey」还是「改授权」，不必盲改。
+
+        ★ 为什么安全：__PROBE__ 这个 cmdKey 在服务端不存在，
+          服务端不会执行任何动作，只返回错误 —— 车辆不会有反应。
+
+        同时探测 M 系官方 cmdKey 里**最无害**的一条（remote_veh_search 寻车），
+        但**只取返回码不下发结果**（poll=False）。
+        """
+        out: dict = {"vin": self._vin, "platform": None, "probes": []}
+        try:
+            vs = self.get_vehicles() or []
+            for v in vs:
+                if str(v.get("vin") or "") == self._vin:
+                    out["platform"] = v.get("vehicleType")
+                    out["modelId"] = v.get("modelId")
+                    break
+        except Exception:  # noqa: BLE001
+            pass
+        for key, note in (("__PROBE_NOT_EXIST__", "不存在的键（安全）"),
+                          ("remote_veh_search", "M 系官方：获取车辆位置")):
+            try:
+                r = self.send_vehicle_command(key, {}, poll=False)
+                out["probes"].append({"cmdKey": key, "note": note,
+                                      "ok": r.get("ok"),
+                                      "resultCode": r.get("resultCode"),
+                                      "msg": str(r.get("msg"))[:120],
+                                      "raw": json.dumps(r.get("raw"),
+                                                        ensure_ascii=False)[:220]})
+            except Exception as err:  # noqa: BLE001
+                out["probes"].append({"cmdKey": key, "note": note,
+                                      "error": f"{type(err).__name__}: {str(err)[:160]}"})
+        return out
 
     def probe_send_command(self) -> dict:
         """★ 2026-10-19：M 系车控通道探测（**不会动到车**）。
@@ -1516,6 +1784,7 @@ class LiApiClient:
                 out["probes"].append({"cmdKey": key, "note": note,
                                       "error": f"{type(err).__name__}: {str(err)[:160]}"})
         return out
+
 
     def probe_realtime_state(self) -> dict:
         """诊断：探测「老平台车型（如理想ONE / M01）」的 real-time-state 通道。
@@ -1600,6 +1869,9 @@ class LiApiClient:
             return False
         self._cli = cli
         self._main_bearer = access
+        # ★ X-CHJ-Token 用的是 _app_token（见 _login 的 2026-10-17 注释）：
+        #   续期后不同步会继续拿旧 token → 服务端 240225 账号登录已过期
+        self._app_token = access
         # ★ 同上：token 重新获取 ⇒ 推进代际
         if getattr(self, "_guard", None) is not None:
             self._guard.bump_token()
@@ -1772,6 +2044,7 @@ class LiApiClient:
         base = (f"vehicle/svm_photo/{ct}/{day}/{self._vin}"
                 f"/data/data_center/upload/{stamp}")
         return [f"{base}picIn{a}.jpg" for a in self.SVM_ANGLES]
+
 
     def sentinel_videos(self, limit: int = 20) -> dict:
         """哨兵视频事件列表（只读）。
@@ -2141,8 +2414,7 @@ class LiApiClient:
             body = json.dumps({"vin": self._vin, "paths": batch})
             try:
                 resp = self._signed_call(
-                    "POST", "/ssp-cloud-vss-service/mobile/vss/get-batch",
-                    body, tok, keepalive=True)
+                    "POST", "/ssp-cloud-vss-service/mobile/vss/get-batch", body, tok)
             except LiApiError as err:
                 # 400 invalid_path: 整批失败
                 if "400" in str(err) or "invalid_path" in str(err):
@@ -2224,7 +2496,7 @@ class LiApiClient:
 
     def _get_mms_token(self) -> str:
         """MMS token（通知 API 用）。"""
-        return self._get_scoped("mms", SCOPE_MMS, AUD_MMS, ttl=780)
+        return self._get_scoped("mms", SCOPE_MMS, AUD_MMS)
 
     def get_notifications(
         self,
@@ -2245,7 +2517,7 @@ class LiApiClient:
         tok = self._get_mms_token()
         q = (f"?appId={MMS_APP_ID}&channelType={channel_type}"
              f"&pageSize={page_size}&pageNumber={page}")
-        r = self._signed_call("GET", EP_MMS_MESSAGE + q, "", tok, keepalive=True)
+        r = self._signed_call("GET", EP_MMS_MESSAGE + q, "", tok)
         data = r.get("data") or {}
         return data.get("elements") or []
 
@@ -2299,7 +2571,7 @@ class LiApiClient:
           本接口走 IDaaS scope token，登录后即可用。
         """
         tok = self._get_scoped("saos_vehicle", SCOPE_SAOS_VEHICLE,
-                               AUD_SAOS_VEHICLE, ttl=780)
+                               AUD_SAOS_VEHICLE)
         r = self._signed_call("GET", EP_SAOS_VEHICLES, "", tok)
         data = r.get("data")
         if isinstance(data, list):
@@ -2323,7 +2595,7 @@ class LiApiClient:
           `/lcp-bff-app-api`，故此通道下其余端点（充电偏好、充电记录等）
           在拿到 X-CHJ-Token 后亦可复用本方法模式。
         """
-        tok = self._get_scoped("lcp_bff", SCOPE_LCP_BFF, AUD_LCP_BFF, ttl=780)
+        tok = self._get_scoped("lcp_bff", SCOPE_LCP_BFF, AUD_LCP_BFF)
         r = self._signed_call("GET", EP_LCP_PNC_LIST, "", tok)
         data = r.get("data") if isinstance(r, dict) else None
         if isinstance(data, list):
@@ -2362,13 +2634,6 @@ class LiApiClient:
     #  其中 65 条走 send-command，另有 3 条同步 API。参见文件头注释。
     # ══════════════════════════════════════════════════════════════════
 
-    # ══════════════════════════════════════════════════════════════════
-    #  ★ 2026-12-21（合上游 v1.8.0 / PR #157）：LiMesh 实验车控通道。
-    #
-    #  只在用户显式把「车控方式」选成 limesh 时生效（默认 default = 原有通道）。
-    #  命令在 executor 里同步跑（SHS 握手 + boxstream 读帧全是阻塞 IO），
-    #  每次命令单独一条连接，发出去就不重发 —— 结果未知时明说，不猜。
-    # ══════════════════════════════════════════════════════════════════
     _mesh = None
     _mesh_entry = None
     _mesh_closed = False
@@ -2382,8 +2647,22 @@ class LiApiClient:
 
     @property
     def mesh_enabled(self):
-        return (self._mesh_entry is not None
-                and self._mesh_entry.options.get("control_channel") == "limesh")
+        if self._mesh_entry is None or self._mesh_entry.options.get("control_channel") != "limesh":
+            return False
+        # ★ M 系（理想 ONE）不走 LiMesh：它有专属 cmdKey 映射（_M01_CMDKEY_MAP）
+        #   与 send-command 权威通道；若 M 系也开 limesh，会绕过 M 系判据
+        #   （switch 的 M 系专属端点分派要求 not mesh_enabled）。
+        from .m01_state import is_m_series
+        if is_m_series(getattr(self, "_ability", None)):
+            return False
+        # 兜底：能力表缺失时，若 real-time-state 已表明是 M 系（独有字段），
+        # 同样不走 LiMesh。
+        try:
+            if self._use_send_command_channel():
+                return False
+        except Exception:  # noqa: BLE001
+            pass
+        return True
 
     def _mesh_command(self, key, data, poll, timeout, ticket):
         from .limesh.client import ControlError
@@ -2402,7 +2681,8 @@ class LiApiClient:
             return self._mesh.execute(key, data, poll, timeout, check)
         except ControlError as err:
             raise LiCommandError(str(err), result_code=err.code,
-                                 push_state=PUSH_STATE_FAILED if err.code is not None else None) from None
+                                 push_state=PUSH_STATE_FAILED if err.code is not None else None,
+                                 detail=getattr(err, "detail", "")) from None
 
     def send_vehicle_command(
         self, command_key: str,
@@ -2659,19 +2939,12 @@ class LiApiClient:
             body["token"] = self._get_vat_token()
 
         # ★ 2026-09-23：重试逻辑收敛到 policy.run_with_retry
-        try:
-            return run_with_retry(
-                _do,
-                on_token_expired=self.invalidate_tokens,
-                before_retry=_refresh_body,
-                policy=POLICY_COMMAND,
-            )
-        except Exception as err:  # noqa: BLE001
-            if _is_unauthorized(err):
-                _LOGGER.warning(
-                    "车控 %s 已清 token 重试一次仍被 401 拒绝：%s",
-                    command_key, err)
-            raise
+        return run_with_retry(
+            _do,
+            on_token_expired=self.invalidate_tokens,
+            before_retry=_refresh_body,
+            policy=POLICY_COMMAND,
+        )
 
     def get_command_result(self, request_id: str) -> dict:
         """查询单条命令的执行结果（401 自动重试）。"""
@@ -2808,7 +3081,7 @@ class LiApiClient:
           集成本来就在拉这个接口（只读数据正常 ⇒ 已验证可用），
           且这些字段 X 系响应里【不存在】⇒ 不会误判。
         """
-        data = self._last_rts
+        data = getattr(self, "_last_rts", None)
         if isinstance(data, dict):
             for key in self._M01_ONLY_FIELDS:
                 if key in data:
@@ -2944,12 +3217,21 @@ class LiApiClient:
         #   之后无论走哪条通道，最终下发前都要 assert_current ——
         #   中间隔着异步等待（唤醒/轮询），正是账号/token 最可能变的窗口。
         _ticket = self._guard.snapshot()
-        if self.mesh_enabled:
-            return self._mesh_command(command_key, command_data, poll, timeout, _ticket)
-
+        # App 实际分流（XHttpControlFactory vs LXLiMeshControlDelegate）：
+        #   - JOB 类（哨兵/拍照/充电/冰箱/场景…，destParams 走 metaJobService）→ LiMesh
+        #   - 其余（空调/座椅/车窗/锁车/后备箱…）→ HTTP cmd/send
+        # 开 LiMesh 后不能把所有命令塞进 LiMesh（实测 AC/锁车返回 2001，
+        # 而 App 对 XHttpControlFactory 的 12 类 ControlType 走的是 HTTP）。
+        # ★ M 系（理想 ONE）先于 LiMesh：M 系有自己的 cmdKey 映射
+        #   （_M01_CMDKEY_MAP，含 sentinelModeSetting→"55.0" 等）与权威
+        #   send-command 通道；即使 control_channel=limesh 也不能让
+        #   M 系的 JOB 类命令绕过 send-command 去走 X 系的 LiMesh 通道。
         if self._use_send_command_channel():
             return self._send_command_via_rvc(command_key, command_data,
                                               poll=poll, timeout=timeout)
+
+        if self.mesh_enabled and _is_job_channel_command(command_key):
+            return self._mesh_command(command_key, command_data, poll, timeout, _ticket)
 
         if wake:
             try:
@@ -2968,6 +3250,19 @@ class LiApiClient:
                 raise LiCommandError(
                     f"命令下发失败 ({command_key})：{_hint}｜原始错误：{err}",
                     request_id="", result_code=None,
+                ) from err
+            # ★ 2026-12-17：车控被 401 拒绝时给出可操作提示（此前只把
+            #   {"status":401,"error":"Unauthorized"} 原样丢给用户，看不出
+            #   「读数据正常、只有车控被拒」= 车控会话失效）。
+            #   run_with_retry 已经把「401 → 清 token → 重试一次」做过；
+            #   仍走到这里说明重试后依旧被拒。
+            if is_token_expired(err):
+                raise LiCommandError(
+                    f"车控被服务端拒绝（HTTP 401，{command_key}）。"
+                    f"读数据正常、只有车控被拒时，一般是车控会话失效 —— "
+                    f"重载集成或重启 HA 后再试；若仍然拒绝，请确认手机 "
+                    f"App 里当前账号仍是该车车主（原始：{err}）",
+                    request_id="", result_code=401,
                 ) from err
             raise
         request_id = resp.get("requestId") or resp.get("data", {}).get("requestId") or ""
@@ -3101,7 +3396,7 @@ class LiApiClient:
           实测），故不再尝试单 scope，也没有回退分支。
         """
         return self._get_scoped(
-            "taskmaster", SCOPE_TASK_MASTER, AUD_VSS, ttl=1800)
+            "taskmaster", SCOPE_TASK_MASTER, AUD_VSS)
 
     def _task_call(self, method: str, path: str, body: str = "") -> dict:
         """任务接口统一入口：完整五件套 token + App 实测头签名调用。
@@ -3271,98 +3566,6 @@ def _hac_key_bytes(hac_key: str) -> bytes:
 
 
 _SSL_CTX = None
-
-#: 线程局部 HTTPS 连接（urllib 每条请求都会重新握手，白花 100~300ms CPU+RTT）
-_KA = threading.local()
-
-#: 只读路径白名单 —— 命中就复用连接（★ 2026-12-19 合上游 1.7.3）。
-#  规则：GET + 前缀命中，或 VSS 批读（幂等 POST，不改状态）。
-#  有副作用的 POST（车控 / 任务保存 / 预约）一律不进白名单，绝不重发。
-_KA_READONLY_PREFIXES = (
-    "/ssp-cloud-vss-service/",                       # VSS 批量读（POST 幂等）
-    "/mms-api/",                                     # 消息中心
-    "/ssp-as-mobile-api/v3-0/vehicles/",             # real-time-state 等
-    "/ssp-travel-x-service/",
-    "/ssp-vehicle-control-service/ssp-vehicle-control/cmd-result/",
-    "/ssp-task-master-service/",                     # 任务大师（GET）
-    "/lcp-bff-app-api/",                             # 用户设置（GET）
-)
-
-
-def _ka_readonly(method: str, path: str) -> bool:
-    """这条请求能不能复用连接（只读、幂等）。"""
-    if not path.startswith(_KA_READONLY_PREFIXES):
-        return False
-    if method == "GET":
-        return True
-    return path.startswith("/ssp-cloud-vss-service/mobile/vss/get-batch")
-
-
-def _ka_host() -> str:
-    return urllib.parse.urlsplit(API_APP).netloc
-
-
-def _ka_conn(timeout: int = 20):
-    """取本线程的连接，没有就建一条（线程池复用 → 连接也跟着复用）。"""
-    conn = getattr(_KA, "conn", None)
-    if conn is None:
-        conn = http.client.HTTPSConnection(
-            _ka_host(), timeout=timeout, context=_ssl_ctx())
-        _KA.conn = conn
-    return conn
-
-
-def _ka_drop() -> None:
-    """把本线程的连接丢掉（出过错 / 服务端要求关闭时调用）。"""
-    conn = getattr(_KA, "conn", None)
-    _KA.conn = None
-    if conn is not None:
-        try:
-            conn.close()
-        except Exception:  # noqa: BLE001
-            pass
-
-
-def _http_json_ka(method: str, path: str, headers: dict, body: bytes | None):
-    """带连接复用的 JSON 调用（**只给幂等只读接口用**）。
-
-    设计取舍：
-      · 只要不是「拿到响应后的业务错误」，一律丢弃连接并退回 urllib 原路径 ——
-        宁可多一次握手，也不改变任何既有错误语义；
-      · 因此即使 keep-alive 跟服务端不兼容，最差也只是回到今天的行为。
-    """
-    try:
-        conn = _ka_conn()
-        conn.request(method, path, body=body, headers=headers)
-        resp = conn.getresponse()
-        raw = resp.read()
-        status = resp.status
-        if resp.will_close:
-            _ka_drop()
-    except Exception:  # noqa: BLE001 —— 连接层问题：退回 urllib
-        _ka_drop()
-        return _http_json_urllib(method, path, headers, body)
-
-    if status >= 400:
-        raise LiApiError(
-            f"{method} {path}: HTTP {status} {raw.decode(errors='replace')[:200]}")
-    try:
-        return json.loads(raw.decode())
-    except Exception:  # noqa: BLE001
-        raise LiApiError(f"{method} {path}: 响应不是 JSON: {raw[:80]!r}")
-
-
-def _http_json_urllib(method: str, path: str, headers: dict, body: bytes | None):
-    """原路径（每条请求新建连接），keep-alive 失败时的兜底。"""
-    req = urllib.request.Request(API_APP + path, method=method, headers=headers,
-                                 data=body)
-    try:
-        with urllib.request.urlopen(req, context=_ssl_ctx(), timeout=20) as resp:
-            return json.loads(resp.read().decode())
-    except urllib.error.HTTPError as e:
-        raise LiApiError(
-            f"{method} {path}: HTTP {e.code} {e.read().decode()[:200]}")
-
 
 def _ssl_ctx():
     global _SSL_CTX

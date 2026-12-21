@@ -48,6 +48,9 @@ EP_PROFILE = "/aisp-account-api/v1-0/profile"         # 用户资料
 EP_WAKEUP = "/iot-connect-manager-service/v2/wakeup"          # 远程唤醒
 EP_KMS_JWT = "/bcs-kms-jwt/jwt/iot2/v1-0/"                    # KMS JWT（控制通道）
 EP_ICN_GNS = "/icn-gns/gns/app/service/vin/{vin}"            # 控制通道
+# Same static app-level query token as XNetApiConst.GET_GNS in App 8.28.3.
+# It is not a per-user credential; never print or persist it in cache/logs.
+GNS_APP_TOKEN = "cZ8oP1oM4xT1wS9i"
 
 # ---------- 签名常量 ----------
 # 11 参数分隔符 = '\n'（liblxnetwork.so 0xa1768 证实）
@@ -203,22 +206,6 @@ CONF_ENABLE_CONTROL = "enable_control"
 DEFAULT_ENABLE_CONTROL = True
 DEFAULT_SCAN_INTERVAL_SECONDS = 60
 
-# ★ 2026-12-08：两个「可归档」的后台轮询开关（默认开，保持原有行为）。
-#   它们是**独立于车辆数据的请求源**，不用的人关掉即可彻底省掉这部分开销：
-#
-#   · 任务大师（enable_task_master）
-#       每 10 分钟拉一次 get_tasks。关掉后不再发这个请求，任务实体保持
-#       最后一次快照（通常是空），creat/update/delete_task 服务仍然可用
-#       —— 服务是直接打接口，不依赖轮询。
-#   · 通知轮询（enable_notify_poll）
-#       每 60 秒拉一次云端消息中心（车辆告警类），抛 lixiang_auto_notification
-#       事件。关掉后不再发请求、不再抛事件；`notify.` 实体仍在（它本来
-#       只是本地占位，发不了消息到车）。
-CONF_ENABLE_TASK_MASTER = "enable_task_master"
-CONF_ENABLE_NOTIFY_POLL = "enable_notify_poll"
-DEFAULT_ENABLE_TASK_MASTER = True
-DEFAULT_ENABLE_NOTIFY_POLL = True
-
 #: 任务大师列表的后台轮询间隔（秒）
 #:
 #: ★ 2026-10-11 从 120 秒大幅放宽 —— 实测事故：
@@ -235,6 +222,22 @@ TASK_POLL_INTERVAL_SECONDS = 600
 TASK_FORCE_REFRESH_COOLDOWN = 60
 MIN_SCAN_INTERVAL_SECONDS = 30
 MAX_SCAN_INTERVAL_SECONDS = 3600
+
+# ★ 2026-12-08（本 fork）：两个「可归档」的后台轮询开关（默认开，保持原有行为）。
+#   它们是**独立于车辆数据的请求源**，不用的人关掉即可彻底省掉这部分开销：
+#
+#   · 任务大师（enable_task_master）
+#       每 10 分钟拉一次 get_tasks。关掉后不再发这个请求，任务实体保持
+#       最后一次快照（通常是空），creat/update/delete_task 服务仍然可用
+#       —— 服务是直接打接口，不依赖轮询。
+#   · 通知轮询（enable_notify_poll）
+#       每 60 秒拉一次云端消息中心（车辆告警类），抛 lixiang_auto_notification
+#       事件。关掉后不再发请求、不再抛事件；`notify.` 实体仍在（它本来
+#       只是本地占位，发不了消息到车）。
+CONF_ENABLE_TASK_MASTER = "enable_task_master"
+CONF_ENABLE_NOTIFY_POLL = "enable_notify_poll"
+DEFAULT_ENABLE_TASK_MASTER = True
+DEFAULT_ENABLE_NOTIFY_POLL = True
 
 SCAN_INTERVAL_SECONDS = DEFAULT_SCAN_INTERVAL_SECONDS
 

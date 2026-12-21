@@ -22,7 +22,6 @@ from typing import Any
 from homeassistant.components.button import ButtonEntity
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
-from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
@@ -94,6 +93,19 @@ M_SERIES_CHARGE_BUTTONS = (
     ("charge_stop", "停止充电", "mdi:stop-circle", "remote_charging_stop"),
 )
 
+# ★ X 系（L / i / X 系，含 L6）：开始 / 停止充电 —— 启用 LiMesh 后可用
+#   权威来源（App JS bundle，2026-09-26 提取；见
+#   lixiang-reverse/docs/充电控制完整破解_20260926.md §2.4 + 充电控制_权威状态_20260928.md）：
+#     cmdKey = remote_charge_control
+#     cmdData = { controlType: "0", statusControlRequest: 1(开始) / 0(停止) }
+#     destParams = mob.metaJobService.remoteChargingControl（→ LiMesh charging 路由）
+#   X 系不启用 LiMesh 时该命令走 HTTP 必返 2009（已实测）→ 这两个按钮只在
+#   mesh_enabled 时创建（M 系有各自 send-command 的按钮，不走这里）。
+X_SERIES_CHARGE_BUTTONS = (
+    ("charge_start", "开始充电", "mdi:play-circle", "1"),
+    ("charge_stop", "停止充电", "mdi:stop-circle", "0"),
+)
+
 
 async def async_setup_entry(
     hass: HomeAssistant,
@@ -126,8 +138,16 @@ async def async_setup_entry(
                 LiM01ChargeButton(coordinator, li_api, device_info, vin, *spec)
                 for spec in M_SERIES_CHARGE_BUTTONS
             ])
+        elif getattr(li_api, "mesh_enabled", False):
+            # ★ X 系：启用 LiMesh 后，开始/停止充电走 remote_charge_control
+            #   （controlType=0 / statusControlRequest 1|0 → charging 路由）；
+            #   未启用 LiMesh 时 HTTP 必返 2009，不建实体。
+            async_add_entities([
+                LiXChargeButton(coordinator, li_api, device_info, vin, *spec)
+                for spec in X_SERIES_CHARGE_BUTTONS
+            ])
     except Exception as _err:  # noqa: BLE001
-        _LOGGER.debug("M 系充电按钮判定失败（忽略）: %s", _err)
+        _LOGGER.debug("充电按钮判定失败（忽略）: %s", _err)
 
 
 class LiCarButton(CoordinatorEntity, ButtonEntity):
@@ -174,6 +194,12 @@ class LiCarButton(CoordinatorEntity, ButtonEntity):
         """
         import time as _t
 
+        if self._cmd_key == "mobileVehSvm" and getattr(self._api, "mesh_enabled", False):
+            from .mesh_settings import apply_setting
+
+            await apply_setting(self, "svm_filekey", None)
+            return
+
         cmd_data = dict(self._cmd_data)
         # 哨兵 / 拍照 需要时间戳（字段名 timestap，非 timestamp）
         if self._cmd_key in ("sentinelModeSetting", "mobileVehSvm"):
@@ -195,6 +221,22 @@ class LiCarButton(CoordinatorEntity, ButtonEntity):
             from .li_api import label_command_error as _label
             raise _label(getattr(self, "_attr_name", None) or self._cmd_key, err) from err
         await self.coordinator.async_request_refresh()
+
+
+class LiXChargeButton(LiCarButton):
+    """X 系（L / i / X 系）启用 LiMesh 后的开始 / 停止充电按钮。
+
+    cmdKey = remote_charge_control；cmdData = {controlType: "0",
+    statusControlRequest: 1(开始)/0(停止)}；destParams 走
+    mob.metaJobService.remoteChargingControl（LiMesh charging 路由）。
+    """
+
+    def __init__(self, coordinator, li_api, device_info, vin: str,
+                 key: str, name: str, icon: str, request: str) -> None:
+        super().__init__(coordinator, li_api, device_info, vin, key, name, icon,
+                         "remote_charge_control",
+                         {"controlType": "0", "statusControlRequest": request},
+                         True)
 
 
 class LiM01ChargeButton(CoordinatorEntity, ButtonEntity):
@@ -228,26 +270,38 @@ class LiM01ChargeButton(CoordinatorEntity, ButtonEntity):
         self._command_key = command_key
         self._last_result: dict | None = None
 
+    @require_control
     async def async_press(self) -> None:
         """下发充电启停（M 系 send-command 通道）并等待结果。"""
+        # ★ 2026-12-18：原先这里用了未定义的 `_label` 与 `err`（复制粘贴残留）
+        #   → NameError。改为与其它按钮一致：失败时用 label_command_error 包一层。
+        from homeassistant.exceptions import HomeAssistantError
+        from .li_api import label_command_error as _label
         try:
             res = await self.hass.async_add_executor_job(
-                self._api.send_vehicle_command, self._command_key, {}, True, 30.0)
-            self._last_result = res
-            _LOGGER.info("车控 %s 已执行: %s", self._command_key, res)
-            if not (res or {}).get("ok"):
-                _fail = (res or {}).get("msg") or "下发失败"
-                _name = getattr(self, "_attr_name", None) or "车控"
-                raise HomeAssistantError(f"{_name}：{_fail}")
+                self._api.send_vehicle_command, self._command_key, {})
         except Exception as err:  # noqa: BLE001
             _LOGGER.error("车控 %s 失败: %s", self._command_key, err)
-            _name = getattr(self, "_attr_name", None) or "车控"
-            raise HomeAssistantError(f"{_name}：{err}") from err
+            raise _label(getattr(self, "_attr_name", None) or "车控", err) from err
+        self._last_result = res
+        _LOGGER.info("车控 %s 已执行: %s", self._command_key, res)
+        if not (res or {}).get("ok"):
+            _fail = (res or {}).get("msg") or "下发失败"
+            raise HomeAssistantError(
+                f"{getattr(self, '_attr_name', None) or '车控'}：{_fail}")
 
     @property
     def extra_state_attributes(self) -> dict:
+        from .li_api import _is_job_channel_command
+
+        if self._api.mesh_enabled and _is_job_channel_command(self._command_key):
+            channel = "LiMesh"
+        elif self._api._use_send_command_channel():
+            channel = "send-command（M 系权威车控通道，非 cmd/send）"
+        else:
+            channel = "HTTP cmd/send"
         attrs: dict = {
-            "通道": "LiMesh" if self._api.mesh_enabled else "send-command（M 系权威车控通道，非 cmd/send）",
+            "通道": channel,
             "cmdKey": self._command_key,
         }
         if self._last_result is not None:

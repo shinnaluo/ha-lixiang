@@ -1,11 +1,17 @@
 # -*- coding: utf-8 -*-
-"""连接复用（keep-alive）传输层的行为契约（1.8.0）。
+"""连接复用（keep-alive）传输层的行为契约。
 
 为什么单独测这个：它是**性能优化**，改错不会报错、只会变慢或行为漂移。
 所以把「复用 / 关闭后重建 / 400 语义 / 失败兜底」钉成用例。
 
 不依赖 HA 运行时：li_api 里的 homeassistant 用最小桩顶替（与 tests/conftest.py
 的「按文件路径加载」思路一致）。
+
+★ 2026-12-21（合上游 1.8.5）：上游把 keep-alive 从本 fork 的
+  `_ka_conn/_http_json_ka/_ka_readonly` 薄封装改成了**内联实现**
+  （`_ka_allowed/_ka_json/_KA_TLS`，连接直接建在 `_ka_json` 里，
+  回退 urllib 放在 `_signed_call` 的调用点）——本文件按新实现重写断言，
+  契约不变：复用、丢弃、400 语义、连接层异常回退、白名单方向。
 """
 from __future__ import annotations
 
@@ -109,7 +115,7 @@ class _Resp:
         self._body = body
         self.will_close = will_close
 
-    def read(self):
+    def read(self, *_a):
         return self._body
 
 
@@ -134,80 +140,99 @@ class _Conn:
         self.closed = True
 
 
-def _patch(monkeypatch, li, conn):
-    made = []
-
-    def _fake_conn(timeout=20):
-        made.append(conn)
-        return conn
-
-    monkeypatch.setattr(li, "_ka_conn", _fake_conn)
-    # 让 _ka_drop() 能真的关到这条假连接（真实实现里它关的是线程局部那条）
-    monkeypatch.setattr(li._KA, "conn", conn, raising=False)
-    return made
+def _install_conn(li, monkeypatch, conn):
+    """把 `_ka_json` 里那句 `_http_client.HTTPSConnection(...)` 换成假连接。"""
+    li._ka_drop()
+    monkeypatch.setattr(
+        li._http_client, "HTTPSConnection",
+        lambda *a, **k: conn)
 
 
 def test_同一条连接被复用(li, monkeypatch):
-    """这条必须走【真的】_ka_conn，才能验证线程局部缓存，别把桩也测了。"""
-    built = []
+    conn = _Conn()
+    _install_conn(li, monkeypatch, conn)
 
-    def _fake_ctor(host, timeout=20, context=None):
-        c = _Conn()
-        built.append(c)
-        return c
+    assert li._ka_json("GET", "/p", {}, "") == {"ok": True}
+    assert li._ka_json("GET", "/p", {}, "") == {"ok": True}
 
-    li._ka_drop()
-    monkeypatch.setattr(li.http.client, "HTTPSConnection", _fake_ctor)
-
-    assert li._http_json_ka("GET", "/p", {}, None) == {"ok": True}
-    assert li._http_json_ka("GET", "/p", {}, None) == {"ok": True}
-
-    assert len(built) == 1, "两次调用应只建一次连接"
-    assert built[0].sent == 2, "第二次应复用同一条连接"
+    assert conn.sent == 2, "两次调用应复用同一条连接"
+    assert conn.closed is False, "正常读完不该关连接"
 
 
 def test_服务端要求关闭时丢弃连接(li, monkeypatch):
-    first = _Conn(_Resp(will_close=True))
-    made = _patch(monkeypatch, li, first)
-    li._http_json_ka("GET", "/p", {}, None)
-    assert first.closed is True
-    assert getattr(li._KA, "conn", None) is None, "will_close 后应丢弃连接"
+    conn = _Conn(_Resp(will_close=True))
+    _install_conn(li, monkeypatch, conn)
+
+    li._ka_json("GET", "/p", {}, "")
+    assert conn.closed is True
+    assert getattr(li._KA_TLS, "conn", None) is None, "will_close 后应丢弃连接"
 
 
 def test_HTTP_400_仍抛_LiApiError_且带状态码(li, monkeypatch):
     conn = _Conn(_Resp(status=400, body=b'{"message":"invalid_path"}'))
-    _patch(monkeypatch, li, conn)
+    _install_conn(li, monkeypatch, conn)
 
     with pytest.raises(li.LiApiError) as ei:
-        li._http_json_ka("POST", "/p", {}, b"{}")
+        li._ka_json("POST", "/p", {}, "{}")
     # get_vss_state 靠 "400" / "invalid_path" 字符串判断坏路径，必须保留
     assert "400" in str(ei.value)
     assert "invalid_path" in str(ei.value)
 
 
-def test_连接层异常退回_urllib(li, monkeypatch):
+def test_连接层异常丢弃坏连接并上抛(li, monkeypatch):
+    """连接层异常 → 必须丢连接并抛出，由调用点回退 urllib。"""
     conn = _Conn(exc=ConnectionResetError("boom"))
-    _patch(monkeypatch, li, conn)
+    _install_conn(li, monkeypatch, conn)
+
+    with pytest.raises(ConnectionResetError):
+        li._ka_json("POST", "/p", {}, "{}")
+    assert conn.closed is True, "出错后必须丢弃坏连接"
+    assert getattr(li._KA_TLS, "conn", None) is None
+
+
+def test_连接层异常时_signed_call_退回_urllib(li, monkeypatch):
+    """`_signed_call` 命中白名单后若连接层失败，必须回退 urllib 跑通。"""
+    api = li.LiApiClient.__new__(li.LiApiClient)
+    api._vin = "V"
+    api._key_id = "k"
+    api._xdev = "d"
+    api._app_token = "t"
+    api._hac = b"secret"
+
+    def _ka_boom(*_a, **_k):
+        raise ConnectionResetError("boom")
+
+    class _FakeUrlResp:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_a):
+            return False
+
+        def read(self):
+            return b'{"fallback": true}'
+
     calls = []
 
-    def _fallback(method, path, headers, body):
-        calls.append(path)
-        return {"fallback": True}
+    def _fake_urlopen(req, **_k):
+        calls.append(req.full_url)
+        return _FakeUrlResp()
 
-    monkeypatch.setattr(li, "_http_json_urllib", _fallback)
+    monkeypatch.setattr(li, "_ka_json", _ka_boom)
+    monkeypatch.setattr(li.urllib.request, "urlopen", _fake_urlopen)
 
-    assert li._http_json_ka("POST", "/p", {}, b"{}") == {"fallback": True}
-    assert calls == ["/p"], "连接层失败应退回 urllib 一次"
-    assert conn.closed is True, "出错后必须丢弃坏连接"
+    path = "/ssp-cloud-vss-service/mobile/vss/get-batch"
+    assert api._signed_call("POST", path, "{}", "bearer") == {"fallback": True}
+    assert calls == [li.API_APP + path], "连接层失败应退回 urllib 一次"
 
 
 def test_非_JSON_响应给出清晰错误(li, monkeypatch):
     conn = _Conn(_Resp(body=b"<html>502</html>"))
-    _patch(monkeypatch, li, conn)
+    _install_conn(li, monkeypatch, conn)
 
     with pytest.raises(li.LiApiError) as ei:
-        li._http_json_ka("GET", "/p", {}, None)
-    assert "不是 JSON" in str(ei.value)
+        li._ka_json("GET", "/p", {}, "")
+    assert "invalid JSON" in str(ei.value)
 
 
 # ── 1.8.2：只读白名单（合上游 1.7.3）─────────────────────────────────
@@ -216,12 +241,12 @@ def test_非_JSON_响应给出清晰错误(li, monkeypatch):
 
 
 def test_白名单包含车控结果轮询(li):
-    assert li._ka_readonly("GET", li.EP_CMD_RESULT + "/abc123") is True
+    assert li._ka_allowed("GET", li.EP_CMD_RESULT + "/abc123") is True
 
 
 def test_白名单包含任务大师列表与字典(li):
-    assert li._ka_readonly("GET", li.EP_TASK_LIST.format(vin="V")) is True
-    assert li._ka_readonly("GET", li.EP_TASK_DICT.format(vin="V")) is True
+    assert li._ka_allowed("GET", li.EP_TASK_LIST.format(vin="V")) is True
+    assert li._ka_allowed("GET", li.EP_TASK_DICT.format(vin="V")) is True
 
 
 def test_白名单绝不放进写请求(li):
@@ -230,23 +255,23 @@ def test_白名单绝不放进写请求(li):
                  li.EP_TASK_UPDATE.format(vin="V"),
                  li.EP_TASK_DELETE.format(vin="V", config_id="1"),
                  li.EP_RVC_SEND, li.EP_WAKEUP):
-        assert li._ka_readonly("POST", path) is False, path
+        assert li._ka_allowed("POST", path) is False, path
 
 
 def test_白名单_VSS批读允许_POST(li):
     """VSS 批读是幂等读，虽是 POST 也复用（这里是最热的路径）。"""
-    assert li._ka_readonly(
+    assert li._ka_allowed(
         "POST", "/ssp-cloud-vss-service/mobile/vss/get-batch") is True
 
 
 def test_白名单只放_GET_且前缀要对(li):
     # v3-0/vehicles 下的只读 GET 放行
-    assert li._ka_readonly(
+    assert li._ka_allowed(
         "GET", "/ssp-as-mobile-api/v3-0/vehicles/V/real-time-state") is True
     # 同域的写接口（v1-0 的 *-update）既不在白名单前缀里，方法也不是 GET
-    assert li._ka_readonly(
+    assert li._ka_allowed(
         "POST", "/ssp-as-mobile-api/v1-0/vehicles/charge-threshold-update") is False
-    assert li._ka_readonly("GET", "/unknown/path") is False
+    assert li._ka_allowed("GET", "/unknown/path") is False
 
 
 def test_任务通道也吃白名单(li, monkeypatch):
@@ -260,7 +285,7 @@ def test_任务通道也吃白名单(li, monkeypatch):
     def _no_urllib(*_a, **_k):
         raise AssertionError("白名单命中时不该再走 urllib")
 
-    monkeypatch.setattr(li, "_http_json_ka", _ka)
+    monkeypatch.setattr(li, "_ka_json", _ka)
     monkeypatch.setattr(li.urllib.request, "urlopen", _no_urllib)
     api = li.LiApiClient.__new__(li.LiApiClient)
     api._vin = "V"

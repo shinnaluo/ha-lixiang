@@ -211,7 +211,7 @@ class TestM01DedicatedEndpoints:
 
     def test_dispatch_by_platform_in_switch(self):
         src = (PKG / "switch.py").read_text(encoding="utf-8")
-        # ★ 2026-12-08：同步端点改走 executor（emit 形式变为
+        # ★ 2026-12-08（本 fork）：同步端点改走 executor（emit 形式变为
         #   `async_add_executor_job(self._api.set_charge_warm, level != 0)`），
         #   断言「调用了 M 系专属端点」而不是旧的调用写法。
         assert "self._api.set_charge_warm, level != 0" in src, "电池保温未按车型分派到 M 系端点"
@@ -691,7 +691,7 @@ class TestM01TokenFallback:
         i = src.find("def _get_mesh_token")
         body = src[i:i + 1800]
         # X 系那一支必须是简单直返，不带 try
-        assert 'self._get_scoped("mesh", SCOPE_MESH, AUD_MESH, ttl=780)' in body
+        assert 'self._get_scoped("mesh", SCOPE_MESH, AUD_MESH)' in body
 
 
 class TestNoDuplicatedDetectionLogic:

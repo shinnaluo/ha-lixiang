@@ -10,9 +10,11 @@ import sys
 import time
 import types
 from unittest.mock import MagicMock
+import urllib.parse
 
 import pytest
 
+# ★ 2026-12-21（本 fork）：CI 里若没装 cryptography/requests，跳过而不是 collection error
 pytest.importorskip("cryptography")
 pytest.importorskip("requests")
 
@@ -113,6 +115,8 @@ def test_result_filters():
     with pytest.raises(client.ControlError) as err:
         client.result([event("id", "done", {"code": 2001, "msg": "private"})], "id")
     assert err.value.code == 2001 and "private" not in str(err.value)
+    # 车辆原因放在 detail 属性（不进 str）；展示层可选用
+    assert err.value.detail == "private"
 
 
 def test_frames():
@@ -200,12 +204,10 @@ def api_module(monkeypatch):
 @pytest.mark.parametrize(
     "key",
     [
+        # JOB 类（destParams → metaJobService）：控制通道=limesh 时走 LiMesh
         "remote_charge_control",
         "sentinelModeSetting",
         "mobileVehSvm",
-        "remoteVehLockControl",
-        "remoteVehACSmartControl",
-        "remoteVehWdwControl",
     ],
 )
 def test_routing_and_readonly(api_module, key):
@@ -234,3 +236,58 @@ def test_routing_and_readonly(api_module, key):
     if baseline:
         with pytest.raises(m.LiChannelNotSupported):
             api.send_command_raw(key, data)
+
+
+@pytest.mark.parametrize("status", [200, 302])
+def test_gns_read_only_transport(api_module, monkeypatch, status):
+    api = api_module.LiApiClient.__new__(api_module.LiApiClient)
+    api._vin = "A" * 17
+    api._key_id = api._xdev = api._app_token = api._main_bearer = "fixture"
+    api._hac = bytes(32)
+    api.configure_mesh(None, types.SimpleNamespace(options={"control_channel": "limesh"}))
+    transport = MagicMock()
+    conn = transport.return_value
+    reply = conn.getresponse.return_value
+    reply.status = status
+    reply.read.return_value = b'{"code":0}'
+    monkeypatch.setattr(api_module._http_client, "HTTPSConnection", transport)
+    if status == 200:
+        assert api.get_vehicle_gns(api._vin, 4) == {"code": 0}
+    else:
+        with pytest.raises(ValueError, match="GNS unavailable"):
+            api.get_vehicle_gns(api._vin, 4)
+    assert transport.call_args.args[0] == "api-app.lixiang.com"
+    conn.request.assert_called_once()
+    token = importlib.import_module("mesh_fixture.const").GNS_APP_TOKEN
+    assert conn.request.call_args.args == (
+        "GET",
+        f"/icn-gns/gns/app/service/vin/{api._vin}?"
+        + urllib.parse.urlencode({"token": token}),
+    )
+    conn.close.assert_called_once_with()
+    api.disable_mesh_session()
+    with pytest.raises(ValueError):
+        api.get_vehicle_gns(api._vin, 4)
+    transport.assert_called_once()
+
+def test_http_control_keys_do_not_use_mesh(api_module, monkeypatch):
+    """App 的 XHttpControlFactory 12 类 ControlType（AC/锁车/车窗…）走 HTTP cmd/send。
+
+    控制通道=limesh 只改变 JOB 类（metaJobService）命令的通道；把 AC 类送到
+    LiMesh 的 vehCtrlService.vehCtrlJobList 会被车辆拒绝（resultCode=2001）。
+    """
+    m = api_module
+    for key in ("remoteVehLockControl", "remoteVehACSmartControl",
+                "remoteVehWdwControl"):
+        assert not m._is_job_channel_command(key)
+        api = m.LiApiClient.__new__(m.LiApiClient)
+        api._guard = MagicMock(spec=["snapshot", "assert_current"])
+        api._vin = "demo"
+        entry = types.SimpleNamespace(options={"control_channel": "limesh"})
+        mesh = MagicMock(vin="demo")
+        api.configure_mesh(mesh, entry)
+        # 只要不触碰 mesh.execute 即可：让 HTTP 路径抛可控异常终止调用
+        api._use_send_command_channel = lambda: (_ for _ in ()).throw(RuntimeError("http"))
+        with pytest.raises(RuntimeError, match="http"):
+            api.send_command(key, {"test": 1})
+        mesh.execute.assert_not_called()

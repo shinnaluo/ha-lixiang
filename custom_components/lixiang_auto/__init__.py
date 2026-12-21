@@ -765,6 +765,14 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                 _LOGGER.debug("老平台通道判定失败（忽略）: %s", _err)
         except Exception as err:  # noqa: BLE001
             _LOGGER.warning("车型功能探测异常（忽略）: %s", err)
+        # ★ 2026-12-21（合上游）：把能力表挂到 li_api —— 供
+        #   `_use_send_command_channel` 的 is_m_series 兜底与 `mesh_enabled`
+        #   的 M 系门控使用（否则 li_api._ability 永远 None）。
+        #   放在 try 外：get_ability 失败时也要置为 None（一致，而不是"没设过"）。
+        try:
+            li_api._ability = ability
+        except Exception:  # noqa: BLE001
+            pass
 
     # ★ 2026-12-21（合上游 v1.8.0）：LiMesh 实验通道装配。
     #   缺 pynacl / 凭据损坏 / 版本不匹配时只降级成「原有通道」，
@@ -773,17 +781,49 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         try:
             from .limesh.auth import private_path
             from .limesh.client import MeshControl
+            from .limesh.gns import Gateway
+
+            mesh_path = private_path(hass, entry)
+            # Gateway：按 APK 的方式自动查询 GNS 网关（提高 LiMesh 连通率）
+            gateway = Gateway(li_api, mesh_path, vin or "")
+
+            def _refresh_main_bearer() -> str:
+                # 主 Bearer 过期 → refresh_token 免密续期，失败再密码重登。
+                # _travel_bearer(force_login=True) 会先试 _refresh_main_bearer()，
+                # 失败则 _login()（并更新 _main_bearer）。
+                return li_api._travel_bearer(True) or ""
 
             li_api.configure_mesh(
-                MeshControl(private_path(hass, entry), vin or ""), entry)
+                MeshControl(mesh_path, vin or "", gateway,
+                            token_getter=lambda: li_api._main_bearer,
+                            refresh_main=_refresh_main_bearer),
+                entry,
+            )
             entry.async_on_unload(li_api.disable_mesh_session)
 
+            async def _refresh_gateway():
+                await hass.async_add_executor_job(gateway.refresh)
+
+            async def _start_discovery():
+                if li_api.mesh_enabled and not li_api._mesh_closed:
+                    hass.async_create_task(_refresh_gateway())
+
             _mesh_on = li_api.mesh_enabled
+            if _mesh_on:
+                try:
+                    await _start_discovery()
+                except Exception as err:  # noqa: BLE001
+                    _LOGGER.debug("LiMesh GNS 网关探测失败（忽略）: %s", err)
 
             async def _channel_changed(_hass, _entry):
                 nonlocal _mesh_on
                 if _mesh_on != li_api.mesh_enabled:
                     _mesh_on = li_api.mesh_enabled
+                    if _mesh_on:
+                        try:
+                            await _start_discovery()
+                        except Exception as err:  # noqa: BLE001
+                            _LOGGER.debug("LiMesh GNS 网关探测失败（忽略）: %s", err)
                     coordinator.async_update_listeners()
 
             entry.async_on_unload(entry.add_update_listener(_channel_changed))
@@ -1758,13 +1798,20 @@ async def _async_entry_updated(hass: HomeAssistant, entry: ConfigEntry) -> None:
 
 
 async def async_remove_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:
-    """删除条目时一并清掉 LiMesh 官方凭据（不留孤儿 secret）。"""
+    """删除条目时一并清掉 LiMesh 官方凭据 + GNS 网关缓存（不留孤儿）。"""
     try:
         from .iot2_settings import settings_store
 
         await settings_store(hass, entry).async_remove()
     except Exception as err:  # noqa: BLE001
         _LOGGER.debug("清理 LiMesh 凭据失败（忽略）: %s", err)
+    try:
+        from .limesh.auth import private_path
+
+        cache = private_path(hass, entry).with_suffix(".gns.json")
+        await hass.async_add_executor_job(cache.unlink, True)
+    except Exception as err:  # noqa: BLE001
+        _LOGGER.debug("清理 GNS 网关缓存失败（忽略）: %s", err)
 
 
 async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
