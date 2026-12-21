@@ -21,6 +21,15 @@
 from __future__ import annotations
 
 import json
+import shutil
+
+import pytest
+
+# ★ 2026-12-21：用例用 bash 跑真实发布脚本，而脚本会调 gh CLI；
+#   CI 上 PATH 被换成假 bin（无 gh）→ 必然失败，故缺条件时跳过。
+pytestmark = pytest.mark.skipif(
+    not (shutil.which("bash") and shutil.which("gh")),
+    reason="需要 bash 与 gh CLI（模拟发布的端到端用例）")
 import os
 import re
 import stat

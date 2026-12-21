@@ -32,6 +32,12 @@ import pytest
 ROOT = Path(__file__).resolve().parent.parent
 CC = ROOT / "custom_components" / "lixiang_auto"
 RE = Path(os.environ.get("LI_REVERSE_DIR", Path(__file__).resolve().parents[2] / "lixiang-reverse"))
+
+# ★ 2026-12-21：这些断言读的是本地克隆 lixiang-reverse 里的文档；
+#   CI / 别人的机器上没有这个兄弟仓库 → 直接 skip，避免误报红灯。
+pytestmark = pytest.mark.skipif(
+    not (RE / "docs").is_dir(),
+    reason="缺少 lixiang-reverse 兄弟仓库（本地文档互锁检查，CI 不适用）")
 MAPPING = (RE / "apk_latest/decompiled/smali_classes11/com/chehejia/lib/vehicle"
            / "limesh/x/helper/XVehicleJobHelper$Companion.smali")
 

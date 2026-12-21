@@ -806,7 +806,11 @@ class LiApiClient:
         self._identity_source = (
             str(identity_source) if identity_source is not None else "")
         self._identity_dirty = False      # 身份有变更待回写 entry
-        self._sig_recover_ts = 0.0        # 签名错误自愈的冷却时间戳
+        # ★ 2026-12-21：冷却时间戳用 0.0 表示「从未自愈过」。
+        #   注意不能用 time.monotonic() 做初值 —— 它从开机起算，
+        #   开机不足 10 分钟的机器上 (now - ts) < 600 会恒成立，
+        #   导致首次签名错误自愈被静默跳过（CI 新 runner 上实测复现）。
+        self._sig_recover_ts = 0.0        # 0.0 = 未自愈过（见 _recover_signature_error）
         self._app_token = str(app_token) if app_token is not None else ""
         # ★ 2026-10-18：缓存最近一帧信号，供「预约充电开关」这类需要
         #   "读当前模式/时间 → 只改开关位" 的同步写接口使用
@@ -897,7 +901,9 @@ class LiApiClient:
         返回 True 表示状态已变（调用方可重试请求一次）。
         """
         now = time.monotonic()
-        if (now - self._sig_recover_ts) < self.SIG_RECOVER_COOLDOWN:
+        # 0.0 表示从未自愈过：此时不做冷却判定（开机时间短的机器上
+        # monotonic() 本身就小于冷却窗口，会把首次自愈误挡掉）。
+        if self._sig_recover_ts and (now - self._sig_recover_ts) < self.SIG_RECOVER_COOLDOWN:
             return False
         self._sig_recover_ts = now
 
