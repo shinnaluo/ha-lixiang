@@ -25,5 +25,5 @@
   "requirements": [
     "pynacl>=1.6.2"
   ],
-  "version": "1.8.5"
+  "version": "1.8.6"
 }

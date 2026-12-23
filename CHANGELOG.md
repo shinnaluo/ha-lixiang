@@ -4,6 +4,50 @@
 
 ---
 
+## [1.8.6] — 2026-12-23
+
+合并上游 `60266fb1 → 222bee51`（11 个提交 / 12 个文件，上游 1.8.5 → 1.8.7）。
+这批提交补上了**场景模式**，并解决了一个平台差异：8797 平台（`hmi_platform == "1"`）
+的 HTTP 车控全部返回 2001，必须整体改走 LiMesh。
+
+### 合并进来的（上游）
+
+- **场景模式（新增 `LiCarSceneModeSelect`）**：露营 / 洗车 / 离车不下电 / 宠物 / 关闭。
+  `cmdKey = open / quit / quit_lock`，`cmdData = {timestamp, sceneMode}`，
+  `destParams = mob.metaJobService.sceneModeCtrl`（JOB → LiMesh）。
+  · L6 实测「小憩」(2) 车端回 301「未知的模式」→ **不列该选项**；
+  · `VSS Vehicle.CarSettings.SceneMode.ModeState` 直接是场景编号（2..6），
+    **0 与 1 都表示「无场景模式」**（实车 quit 后回 1 而非 0）→ 都显示「关闭」；
+  · 已处于「关闭」时再选关闭 = no-op，不发命令。
+- **宠物模式「退出并闭锁」按钮**（`quit_lock` + `sceneMode 6`），
+  仅在启用 LiMesh 且能力表支持 `remoteSceneMode` 时创建。
+- **8797 平台（`hmi_platform == "1"`）启用 LiMesh 后全部命令走 LiMesh**：
+  该平台 HTTP `cmd/send` 对所有车控返回 2001（实测），不能再按 JOB 表分流；
+  其余平台（如 L6 的 `hmi_platform == "6"`）仍保持「JOB 类走 LiMesh、其余走 HTTP」。
+  新增 `_hmi_platform()` / `_mesh_all_commands()`，判据取自 `Hpcm.hmi_platform`。
+- **场景模式 job 的两套形态**：`limesh/client.py` 增加平铺结构（`cmdKey` 与
+  `timestamp/sceneMode` 同级、不包 `cmdData`）与 **SS3 + VAT token** 变体
+  （`MeshControl` 新增 `vat_getter`，`__init__` 传 `li_api._get_vat_token`）；
+  路由放行 `sceneModeCtrl`（`limesh/relay.py`）。
+- 回执判定：`code=3029`（`VEHICLE_SUCCESS_XMODE_PROGRESSING`）视为**执行中**继续等
+  `done`，不再当失败。
+- `_JOB_CHANNEL_COMMANDS` 补 `open` / `quit` / `quit_lock`。
+
+### 本 fork 的加固（合并时保留 / 回填）
+
+- 上一轮（1.8.5）的全部加固原样保留：签名自愈冷却初值、keep-alive 白名单里的任务大师
+  只读 GET、同步端点走 executor、`_unrecorded_attributes`、401 可执行提示、
+  后台轮询开关与 `_ALL_SERVICES` 收口。
+- `test_limesh.py` 继续带 `importorskip`（缺 `cryptography` / `requests` 时跳过）。
+
+### 校验
+
+- 整包 import 冒烟通过；本机 pytest **2516 passed / 22 skipped**，
+  失败项只剩环境性（本机无 bash / git）。
+- `test_hmi_platform_mesh.py`（新增，129 行）与更新后的 `test_limesh.py` /
+  `test_charge_limit_mesh.py` 全部通过。
+- 场景模式与 8797 平台分流只在启用 LiMesh 时生效，LiMesh 关闭时行为与 1.8.5 一致。
+
 ## [1.8.5] — 2026-12-22
 
 合并上游 `cdf25af0 → 60266fb1`（42 个提交 / 36 个文件，含 #160–#172）。
