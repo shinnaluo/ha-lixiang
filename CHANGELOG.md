@@ -4,6 +4,57 @@
 
 ---
 
+## [1.8.7] — 2026-12-23
+
+合并上游 `222bee51 → 9b0926cd`（12 个提交 / 13 个文件，上游 1.8.7 → 1.8.10，PR #177–#180）。
+这批提交做两件事：**没开 LiMesh 时不再让人「点了没反应」**，以及 **冰箱做成 Climate 实体、空调实体收口**。
+
+### 合并进来的（上游）
+
+- **未启用 LiMesh 的明确提示**（PR #177 / 上游 1.8.8）：
+  - 8797 平台（`hmi_platform == "1"`）未启用 LiMesh：`send_command` 直接抛
+    `LiChannelNotSupported(code=2001)`，不再白发一次注定 2001 的 HTTP 请求，提示
+    「8797 平台车控必须启用 LiMesh —— 该平台 HTTP 通道对所有车控都返回 2001」。
+  - JOB 类命令未启用 LiMesh：只读原因/异常文案从「当前版本不支持控制」改为引导
+    「把车控方式设为 LiMesh 后使用」（仍保留 LiNdn / 不支持 关键词，两处逐字一致）。
+- **8797 的 LiMesh 分流真正生效**（PR #178 / 上游 1.8.9）：正常 VSS 轮询路径也补
+  `set_last_vss`（此前只在 M 系分支回填 → X 系 `_hmi_platform()` 恒空，「8797 全走 LiMesh」实际不生效）；
+  `hmi_platform` 做缓存，某轮缺 Hpcm 时沿用上次有效值；`_platform_from_vss` 容错
+  `"6.0"` / 数字 / 带空白。`_mesh_all_commands()` 公开为 `mesh_all_commands()`（旧名保留）。
+- **LiMesh 空调参数（8797 实车验证）**：开机 `acCtrlType=frtACAUTOSw`（`acCountdownTimer=30`）、
+  独立调温 `setACTemp`；mesh 调温补乐观温度（UI 立即显示新设定）。
+- **结构化 `submitted` 标志**（PR #180）：`LiCommandError` / `limesh.ControlError` 新增
+  `submitted`（True=已发出、回执未知；False=未发送），climate 的回读确认不再靠匹配错误字符串。
+- **冰箱 Climate 实体**（PR #179 / 上游 1.8.10，新增 `fridge.py`）：
+  - V1（`hc_car_refrigeratory` 能力值 1）：关闭 / 制冷 / 制热；制冷 0–7°C，制热 35–50°C
+  - V2（能力值 2，8797）：电源 + 六档预设（冷冻/冰沙/冷藏/药妆/温奶/热饮）；
+    制冷 −6–15°C，制热 35–50°C；负温以有符号字符串下发
+  - 能力判定优先 `Hpcm.hc_car_refrigeratory`，缺失回退 `ConfigCode.vehRefrigerator == "LI1"`
+  - 新增信号 `fridge_heat_temp`（`Vehicle.Cabin.Fridge.HeatTempSt`），
+    `fridge_cool_temp` / `fridge_mode` / `fridge_status` 由 MID 提升为 HIGH 频率
+  - **空调实体收口**：停止注册「空调控制类型」select 与「空调设定温度」number，
+    空调统一由 climate 实体提供（只读温度信号保留）
+
+### 本 fork 的加固（合并时保留 / 回填）
+
+- 前两轮（1.8.5 / 1.8.6）的全部加固原样保留：签名自愈冷却初值、keep-alive 白名单里的任务大师
+  只读 GET、同步端点走 executor、`_unrecorded_attributes`、401 可执行提示、
+  后台轮询开关与 `_ALL_SERVICES` 收口。
+- `li_api.py` 整体取上游 1.8.10 后再回填 fork 三处增量（401 提示重建、keep-alive 任务大师白名单、
+  签名自愈冷却初值），不保留已被上游取代的手抄版 `_hmi_platform` 实现。
+- `coordinator.py` 保留 fork 的轮询/缓存改造，只嫁接上游新增的 `set_last_vss` 回填一行。
+
+### 校验
+
+- 整包 import 冒烟通过；本机 pytest **2554 passed / 22 skipped**，
+  唯一失败项是环境性的（本机无 bash / WSL，`test_pr_guard` 的 help 断言，CI 内通过）。
+- 新增用例全绿：`test_fridge_control.py`（冰箱能力/温度/预设）、
+  `test_climate_mesh_confirm.py`（mesh 调温回读确认）、更新后的
+  `test_hmi_platform_mesh.py`（轮询 → 车控分流端到端）与 `test_signals.py`。
+- 为通过新用例，`_adapt_interval` 读取 `update_interval` 改为 `getattr(..., None)`（协调器被替换/精简时不再 AttributeError）。
+
+---
+
 ## [1.8.6] — 2026-12-23
 
 合并上游 `60266fb1 → 222bee51`（11 个提交 / 12 个文件，上游 1.8.5 → 1.8.7）。

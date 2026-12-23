@@ -635,7 +635,18 @@ def _is_job_channel_command(command_key: str) -> bool:
 #:   实体在 extra_state_attributes 里暴露它，并在写入时抛出，保证
 #:   「用户看到的提示」与「实际抛出的错误」逐字一致。
 #:   （文案须保留 "LiNdn" 与 "不支持" 关键词 —— 有测试断言。）
-JOB_CHANNEL_NOTICE = "该命令走理想 App 的 LiNdn（JOB）通道，当前版本不支持控制"
+JOB_CHANNEL_NOTICE = (
+    "该命令走理想 App 的 LiNdn（JOB）通道 —— 请在集成选项把「车控方式」设为 "
+    "LiMesh 后使用（未启用 LiMesh 时 HTTP 通道不支持该命令）"
+)
+
+#: 8797 平台（hmi_platform == "1"）未启用 LiMesh 时的提示。
+#: 该平台 HTTP cmd/send 对所有车控都返回 2001（实测）→ 必须启用 LiMesh。
+HMI_PLATFORM_1_NOTICE = (
+    "8797 平台（hmi_platform=1）的车控必须启用 LiMesh：请打开集成选项，"
+    "把「车控方式」选择为 LiMesh —— 该平台 HTTP 通道对所有车控都会返回 2001。"
+    "状态读取不受影响"
+)
 
 #: 属性名（中文，便于用户在 HA 开发者工具里直接读懂）
 JOB_CHANNEL_REASON_ATTR = "只读原因"
@@ -676,9 +687,7 @@ def ensure_job_channel_supported(command_key: str) -> None:
     if not _is_job_channel_command(command_key):
         return
     raise LiChannelNotSupported(
-        f"「{command_key}」{JOB_CHANNEL_NOTICE}。"
-        f"这是已知限制：该命令走理想 App 的 LiNdn（JOB）长连接，"
-        f"HTTP 车控接口（cmd/send）不支持。状态读取不受影响，仍可正常查看。",
+        f"「{command_key}」{JOB_CHANNEL_NOTICE}。状态读取不受影响，仍可正常查看。",
         result_code=2009, push_state=PUSH_STATE_FAILED,
     )
 
@@ -698,13 +707,17 @@ class LiCommandError(LiApiError):
 
     def __init__(self, message: str, *, request_id: str = "",
                  result_code: int | None = None, push_state: int | None = None,
-                 detail: str = "") -> None:
+                 detail: str = "", submitted: bool | None = None) -> None:
         super().__init__(message)
         self.request_id = request_id
         self.result_code = result_code
         self.push_state = push_state
         # 车辆返回的原因（如「车辆已启动，不支持远程拍照」）——不进入 str()
         self.detail = detail
+        # ★ 2026-12-23：是否【已提交】到车辆（True/False/None=未知）。
+        #   由 LiMesh 的 ControlError 透传：True = 已发出、回执未知
+        #   （展示层可回读 VSS 确认）；False = 未发送。
+        self.submitted = submitted
 
 
 def label_command_error(label: str, err: BaseException) -> BaseException:
@@ -746,22 +759,29 @@ def label_command_error(label: str, err: BaseException) -> BaseException:
             return LiApiError(f"{label}：{_tip}（原始：{err}）")
     if isinstance(err, LiCommandError):
         detail = getattr(err, "detail", "")
+        submitted = getattr(err, "submitted", None)
         try:
             return type(err)(msg, request_id=err.request_id,
                              result_code=err.result_code,
                              push_state=err.push_state,
-                             detail=detail)
+                             detail=detail, submitted=submitted)
         except Exception:  # noqa: BLE001
             # 子类构造签名不同 → 退化为基类，但仍保留关键字段
             try:
                 return LiCommandError(msg, request_id=err.request_id,
                                       result_code=err.result_code,
                                       push_state=err.push_state,
-                                      detail=detail)
+                                      detail=detail, submitted=submitted)
             except TypeError:
-                return LiCommandError(msg, request_id=err.request_id,
-                                      result_code=err.result_code,
-                                      push_state=err.push_state)
+                try:
+                    return LiCommandError(msg, request_id=err.request_id,
+                                          result_code=err.result_code,
+                                          push_state=err.push_state,
+                                          submitted=submitted)
+                except TypeError:
+                    return LiCommandError(msg, request_id=err.request_id,
+                                          result_code=err.result_code,
+                                          push_state=err.push_state)
     return err
 
 
@@ -932,6 +952,7 @@ class LiApiClient:
         #   "读当前模式/时间 → 只改开关位" 的同步写接口使用
         #   （否则会把用户已设的预约时间清空）。
         self._last_vss: dict = {}
+        self._last_hmi_platform = ""
         # ★ 2026-10-19：最近一帧 real-time-state（M 系车型指纹来源）
         self._last_rts: dict = {}
         # ★ 主 Bearer（PAKE 登录后的 access_token）—— travel 等接口需要（App 抓包 x-chj-token = APP-xxx）
@@ -1095,6 +1116,10 @@ class LiApiClient:
     def set_last_vss(self, vss: dict | None) -> None:
         """coordinator 每轮轮询后回填最近一帧信号（供同步写接口读当前值）。"""
         self._last_vss = vss or {}
+        # 同一车辆的部分轮询可能缺少 Hpcm。只保留已知平台，其他信号不跨帧合并。
+        platform = self._platform_from_vss(self._last_vss)
+        if platform:
+            self._last_hmi_platform = platform
 
     def _hmi_platform(self) -> str:
         """本车 HMI 平台代号（Hpcm.hmi_platform；取不到 → ""）。
@@ -1104,26 +1129,45 @@ class LiApiClient:
           不能再按 _JOB_CHANNEL_COMMANDS 分流（这是 App 前台/后台之外的
           平台差异）。
         """
+        return (getattr(self, "_last_hmi_platform", "")
+                or self._platform_from_vss(getattr(self, "_last_vss", None) or {}))
+
+    @staticmethod
+    def _platform_from_vss(vss: dict) -> str:
+        """从 VSS 的 Hpcm 值取 hmi_platform（字符串；取不到 → ""）。
+
+        ★ 2026-12-23：容错 `"6.0"` / `6` / `" 6 "` 等写法（统一成十进制整数字符串），
+          也能正确忽略 `None` / `""` / 非数字。
+        """
         from .vehicle_hpcm import parse_hpcm_value
 
-        vss = getattr(self, "_last_vss", None) or {}
         for k in ("hu_diag", "Vehicle.HU.Diag.Hpcm", "/Vehicle.HU.Diag.Hpcm", "hpcm"):
             sig = vss.get(k)
             if sig is None:
                 continue
             val = sig.get("value") if isinstance(sig, dict) else sig
             hpcm = parse_hpcm_value(val)
-            if hpcm.available:
-                return str(hpcm.hmi_platform or "")
+            platform = hpcm.get("hmi_platform")
+            if platform is None:
+                continue
+            text = str(platform).strip()
+            # "6.0"（JSON 数字被转成字符串）→ "6"；"1e0" 之类不认（保守）
+            if text.endswith(".0") and text[:-2].isdigit():
+                text = text[:-2]
+            if text.isdigit():
+                return text
         return ""
 
-    def _mesh_all_commands(self) -> bool:
+    def mesh_all_commands(self) -> bool:
         """是否启用 LiMesh 后【全部】命令都走 LiMesh（不按 JOB 表分流）。
 
         判据：Hpcm.hmi_platform == "1"（8797 平台）。该平台 HTTP 车控
         全部 2001，必须全走 LiMesh（用户 2026-12-22 反馈 + 实测）。
         """
         return self._hmi_platform() == "1"
+
+    # 兼容旧内部名（测试/内部调用仍可用）
+    _mesh_all_commands = mesh_all_commands
 
     def _notify_token_update(self) -> None:
         """把最新 token 交给回调（由集成侧写入 config entry 持久化）。
@@ -2717,7 +2761,8 @@ class LiApiClient:
         except ControlError as err:
             raise LiCommandError(str(err), result_code=err.code,
                                  push_state=PUSH_STATE_FAILED if err.code is not None else None,
-                                 detail=getattr(err, "detail", "")) from None
+                                 detail=getattr(err, "detail", ""),
+                                 submitted=getattr(err, "submitted", None)) from None
 
     def send_vehicle_command(
         self, command_key: str,
@@ -3268,8 +3313,16 @@ class LiApiClient:
         # ★ 2026-12-22：hmi_platform == "1"（8797 平台）→ 全部走 LiMesh
         #   （HTTP cmd/send 对所有车控 2001）；其余平台仍按 JOB 表分流。
         if self.mesh_enabled and (
-                _is_job_channel_command(command_key) or self._mesh_all_commands()):
+                _is_job_channel_command(command_key) or self.mesh_all_commands()):
             return self._mesh_command(command_key, command_data, poll, timeout, _ticket)
+
+        # ★ 2026-12-23：8797 平台（hmi_platform == "1"）但未启用 LiMesh →
+        #   直接给明确提示（HTTP 对所有车控 2001，走下去只会是含糊的失败）。
+        if not self.mesh_enabled and self.mesh_all_commands():
+            raise LiChannelNotSupported(
+                f"「{command_key}」{HMI_PLATFORM_1_NOTICE}",
+                result_code=2001, push_state=PUSH_STATE_FAILED,
+            )
 
         if wake:
             try:
