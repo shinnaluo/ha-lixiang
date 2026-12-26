@@ -120,6 +120,10 @@ APP_PUBLIC_PREFIXES = (
     "d75a9801",       # RFC8032 TEST 1 公钥
     "3d4017c3",       # RFC8032 TEST 2 公钥
     "302e0201",       # Ed25519 私钥 DER 前缀（RFC 8410 固定头，非密钥）
+    # ★ 2026-12-26（本 fork）：LiMesh 网关的**服务端公钥**（limesh/relay.py
+    #   SERVER_PUBLIC_KEY）。公钥不是密钥，客户端内置它只为校验握手对象确实是
+    #   官方网关，App 里同样是明文常量；不登记会导致本用例在本地必红。
+    "bb3b185513026792",  # LiMesh 网关服务端公钥（公钥非密钥）
 )
 
 

@@ -745,6 +745,10 @@ def label_command_error(label: str, err: BaseException) -> BaseException:
     if not label:
         return err
     msg = f"{label}：{err}"
+    # ★ 2026-12-26（自检第 11 轮）：幂等 —— 已经带过同一个部件名前缀就原样返回。
+    #   多层都会调本函数（实体层 + 通道层），不去重会出现「空调：空调：…」。
+    if str(err).startswith(f"{label}："):
+        return err
     if _is_unauthorized(err) and "重载集成" not in msg:
         # ★ 2026-12-09（本 fork 保留）：401 原文是 `HTTP 401 {"status":401,...}`，
         #   用户看不出该做什么。这里换成可执行的说明，原始报文留在括号里。
@@ -782,6 +786,19 @@ def label_command_error(label: str, err: BaseException) -> BaseException:
                     return LiCommandError(msg, request_id=err.request_id,
                                           result_code=err.result_code,
                                           push_state=err.push_state)
+    # ★ 2026-12-26（自检第 11 轮）：**非命令类**的 API 错误也要带部件名。
+    #   此前只包装 LiCommandError，而最常见的一类失败 —— HTTP / 网络 /
+    #   服务端 {"ok":false} —— 抛的是 LiApiError（LiCommandError 的**父类**），
+    #   于是「点充电盖，网关 502」在 HA 里只显示
+    #   `POST /xxx: HTTP 502 …`，看不出是哪个控件（正是本函数存在的理由）。
+    #   范围**只到 LiApiError**：ValueError / KeyError 这类是代码缺陷，保持原样
+    #   （既有 test_non_command_error_untouched 的契约）；也不吞掉外部
+    #   HomeAssistantError（如门禁「车控已禁用」）—— 那句本来就够清楚。
+    if isinstance(err, LiApiError):
+        try:
+            return type(err)(msg)
+        except Exception:  # noqa: BLE001 —— 构造签名不接受单参数 → 退化为基类
+            return LiApiError(msg)
     return err
 
 
@@ -800,6 +817,30 @@ class LiChannelNotSupported(LiCommandError):
 
     本异常让用户得到【明确提示】，而不是"点了没反应"。
     """
+
+
+def strict_hhmm(raw) -> str | None:
+    """把车况里的时间值规整成 ``"HH:MM"``；None / 形态不对 → None（绝不猜）。
+
+    ★ 2026-12-26（自检第 10 轮）：原本这里是 ``set_charge_appointment()`` 内部的
+      嵌套 ``_hhmm()``。现在「改预约时间区间」也要用同一套校验，抽成模块级，
+      避免出现第二份逐字复制（第 3 轮刚清过 ``probe_send_command`` 的四份副本）。
+      ``"9:5"`` → ``"09:05"``；``"abc"`` / ``"25:00"`` / ``"23:00:00"`` → None
+      （三段形态不认：宁可拒绝下发，也不猜用户想设几点）。
+    """
+    if raw is None:
+        return None
+    s = str(raw).strip().strip('"')
+    parts = s.split(":")
+    if len(parts) != 2:
+        return None
+    try:
+        hh, mm = int(parts[0]), int(parts[1])
+    except ValueError:
+        return None
+    if not (0 <= hh <= 23 and 0 <= mm <= 59):
+        return None
+    return f"{hh:02d}:{mm:02d}"
 
 
 class _TokenExpired(TokenExpired):
@@ -1730,123 +1771,6 @@ class LiApiClient:
                     break
         except Exception:  # noqa: BLE001
             pass
-        for key, note in (("__PROBE_NOT_EXIST__", "不存在的键（安全）"),
-                          ("remote_veh_search", "M 系官方：获取车辆位置")):
-            try:
-                r = self.send_vehicle_command(key, {}, poll=False)
-                out["probes"].append({"cmdKey": key, "note": note,
-                                      "ok": r.get("ok"),
-                                      "resultCode": r.get("resultCode"),
-                                      "msg": str(r.get("msg"))[:120],
-                                      "raw": json.dumps(r.get("raw"),
-                                                        ensure_ascii=False)[:220]})
-            except Exception as err:  # noqa: BLE001
-                out["probes"].append({"cmdKey": key, "note": note,
-                                      "error": f"{type(err).__name__}: {str(err)[:160]}"})
-        return out
-
-    def probe_send_command(self) -> dict:
-        """★ 2026-10-19：M 系车控通道探测（**不会动到车**）。
-
-        手法：用【一定不存在】的 cmdKey 调 send-command：
-          · 返回「命令不存在」类错误 → **通道本身通了**（只是 cmdKey 不对）→ 换键即可
-          · 返回 100035 / access_denied     → **入口就拒** → 得换授权方式
-        两者区分开，就能确定「改 cmdKey」还是「改授权」，不必盲改。
-
-        ★ 为什么安全：__PROBE__ 这个 cmdKey 在服务端不存在，
-          服务端不会执行任何动作，只返回错误 —— 车辆不会有反应。
-
-        同时探测 M 系官方 cmdKey 里**最无害**的一条（remote_veh_search 寻车），
-        但**只取返回码不下发结果**（poll=False）。
-        """
-        out: dict = {"vin": self._vin, "platform": None, "probes": []}
-        try:
-            vs = self.get_vehicles() or []
-            for v in vs:
-                if str(v.get("vin") or "") == self._vin:
-                    out["platform"] = v.get("vehicleType")
-                    out["modelId"] = v.get("modelId")
-                    break
-        except Exception:  # noqa: BLE001
-            pass
-        for key, note in (("__PROBE_NOT_EXIST__", "不存在的键（安全）"),
-                          ("remote_veh_search", "M 系官方：获取车辆位置")):
-            try:
-                r = self.send_vehicle_command(key, {}, poll=False)
-                out["probes"].append({"cmdKey": key, "note": note,
-                                      "ok": r.get("ok"),
-                                      "resultCode": r.get("resultCode"),
-                                      "msg": str(r.get("msg"))[:120],
-                                      "raw": json.dumps(r.get("raw"),
-                                                        ensure_ascii=False)[:220]})
-            except Exception as err:  # noqa: BLE001
-                out["probes"].append({"cmdKey": key, "note": note,
-                                      "error": f"{type(err).__name__}: {str(err)[:160]}"})
-        return out
-
-    def probe_send_command(self) -> dict:
-        """★ 2026-10-19：M 系车控通道探测（**不会动到车**）。
-
-        手法：用【一定不存在】的 cmdKey 调 send-command：
-          · 返回「命令不存在」类错误 → **通道本身通了**（只是 cmdKey 不对）→ 换键即可
-          · 返回 100035 / access_denied     → **入口就拒** → 得换授权方式
-        两者区分开，就能确定「改 cmdKey」还是「改授权」，不必盲改。
-
-        ★ 为什么安全：__PROBE__ 这个 cmdKey 在服务端不存在，
-          服务端不会执行任何动作，只返回错误 —— 车辆不会有反应。
-
-        同时探测 M 系官方 cmdKey 里**最无害**的一条（remote_veh_search 寻车），
-        但**只取返回码不下发结果**（poll=False）。
-        """
-        out: dict = {"vin": self._vin, "platform": None, "probes": []}
-        try:
-            vs = self.get_vehicles() or []
-            for v in vs:
-                if str(v.get("vin") or "") == self._vin:
-                    out["platform"] = v.get("vehicleType")
-                    out["modelId"] = v.get("modelId")
-                    break
-        except Exception:  # noqa: BLE001
-            pass
-        for key, note in (("__PROBE_NOT_EXIST__", "不存在的键（安全）"),
-                          ("remote_veh_search", "M 系官方：获取车辆位置")):
-            try:
-                r = self.send_vehicle_command(key, {}, poll=False)
-                out["probes"].append({"cmdKey": key, "note": note,
-                                      "ok": r.get("ok"),
-                                      "resultCode": r.get("resultCode"),
-                                      "msg": str(r.get("msg"))[:120],
-                                      "raw": json.dumps(r.get("raw"),
-                                                        ensure_ascii=False)[:220]})
-            except Exception as err:  # noqa: BLE001
-                out["probes"].append({"cmdKey": key, "note": note,
-                                      "error": f"{type(err).__name__}: {str(err)[:160]}"})
-        return out
-
-    def probe_send_command(self) -> dict:
-        """★ 2026-10-19：M 系车控通道探测（**不会动到车**）。
-
-        手法：用【一定不存在】的 cmdKey 调 send-command：
-          · 返回「命令不存在」类错误 → **通道本身通了**（只是 cmdKey 不对）→ 换键即可
-          · 返回 100035 / access_denied     → **入口就拒** → 得换授权方式
-        两者区分开，就能确定「改 cmdKey」还是「改授权」，不必盲改。
-
-        ★ 为什么安全：__PROBE__ 这个 cmdKey 在服务端不存在，
-          服务端不会执行任何动作，只返回错误 —— 车辆不会有反应。
-
-        同时探测 M 系官方 cmdKey 里**最无害**的一条（remote_veh_search 寻车），
-        但**只取返回码不下发结果**（poll=False）。
-        """
-        out: dict = {"vin": self._vin, "platform": None, "probes": []}
-        try:
-            vs = self.get_vehicles() or []
-            for v in vs:
-                if str(v.get("vin") or "") == self._vin:
-                    out["platform"] = v.get("vehicleType")
-                    out["modelId"] = v.get("modelId")
-                    break
-        except Exception:  # noqa: BLE001
-            pass
         if self.mesh_enabled:
             return {**out, "error": "LiMesh 已启用，跳过 HTTP 车控探测"}
         for key, note in (("__PROBE_NOT_EXIST__", "不存在的键（安全）"),
@@ -1863,7 +1787,6 @@ class LiApiClient:
                 out["probes"].append({"cmdKey": key, "note": note,
                                       "error": f"{type(err).__name__}: {str(err)[:160]}"})
         return out
-
 
     def probe_realtime_state(self) -> dict:
         """诊断：探测「老平台车型（如理想ONE / M01）」的 real-time-state 通道。
@@ -2381,7 +2304,7 @@ class LiApiClient:
         for ct, _pfx in CHARGE_TYPE_PREFIX:
             try:
                 r = self.get_charge_monthly_stats(ct)
-                _LOGGER.debug("{d}ct=%s code=%s msg=%s data_len=%s",
+                _LOGGER.debug("充电累计量 ct=%s code=%s msg=%s data_len=%s",
                                 ct, r.get("code"), r.get("message") or r.get("msg"),
                                 len(r.get("data") or []))
                 if r.get("code") not in (None, 0):
@@ -2396,9 +2319,9 @@ class LiApiClient:
                     except (TypeError, ValueError):
                         continue
             except Exception as _e:  # noqa: BLE001
-                _LOGGER.debug("{d}get_charge_monthly_stats(%s) 异常: %r", ct, _e)
+                _LOGGER.debug("充电累计量 get_charge_monthly_stats(%s) 异常: %r", ct, _e)
                 continue
-        _LOGGER.debug("{d}total=%s got=%s", total, got)
+        _LOGGER.debug("充电累计量 total=%s got=%s", total, got)
         return round(total, 2) if got else None
 
     def get_charge_monthly_stats(self, charging_type: int = 1) -> dict:
@@ -2925,29 +2848,118 @@ class LiApiClient:
         请求体字段（沿用我们已实证的 controlType='3' 那套命名）：
             statusControlRequest / controlType="3"
             OrderChargingSwitch: "1"/"0"
-            OrderChargingMode / reserveStartTime / NewReserveFinishTime / isContinue
-            —— 开关切换时后几项要**带当前值**，否则服务端会清掉原预约。
+            reserveStartTime / NewReserveFinishTime / isContinue
+            —— 开关切换时这几项要**带当前值**，否则服务端会清掉原预约。
+
+        ★ 2026-12-26（自检第 4 轮）：两个真问题，一并修掉。
+          ① **拿 "00:00" 假默认值覆盖用户预约**：此前 start/end 取不到就
+             `or "00:00"`，即车况快照还没到（首次刷新未完成 / real-time-state
+             失败 / 该车没返回 appointmentTime）时，点「预约充电」开关会把
+             `reserveStartTime=00:00, NewReserveFinishTime=00:00` 写进服务端
+             —— 用户的预约时间被清零，而且**看起来成功**（典型的「点了没用但
+             看着像成功」）。现在开启时若取不到有效时间就**拒绝下发**并明确
+             说明原因（`submitted=False`，未发出）；关闭时照发，但**不带**
+             时间字段，绝不拿假值写。
+          ② `isContinue` 没带：real-time-state 的 appointmentTime 里本来就有
+             它（m01_state 现已映射成内部键 `__m01_appt_continue`），此前被丢掉
+             → 服务端按默认值写回，车主的「连续充电」设置被重置。现在已知就带。
+          另：历史遗留的死代码 `_appt`（读 `charge_appointment` 却从未使用）
+          已删除 —— 判断「能不能安全下发」只看起止时间是否有效。
 
         状态来源：real-time-state 的
             `chargeSetting.appointmentTime.{chargeOnOff,startTime,endTime,isContinue}`
-            （m01_state 已映射到 charge_appointment / _start / _end）。
+            （m01_state 已映射到 charge_appointment / _start / _end，
+             isContinue 映射到内部键 __m01_appt_continue）。
 
         ★ 只有 M 系（理想ONE）走这个端点；X 系无此功能
           （M 系配置表有 SetChargeAppointment，X 系表没有）。
         """
         vss = (getattr(self, "_last_vss", None) or {})
-        _appt = ((vss.get("charge_appointment") or {}).get("value"))
-        _st = ((vss.get("charge_appointment_start") or {}).get("value")) or "00:00"
-        _et = ((vss.get("charge_appointment_end") or {}).get("value")) or "00:00"
+        _st = strict_hhmm((vss.get("charge_appointment_start") or {}).get("value"))
+        _et = strict_hhmm((vss.get("charge_appointment_end") or {}).get("value"))
+        _cont = ((vss.get("__m01_appt_continue") or {}).get("value"))
+
+        body: dict = {"vin": self._vin,
+                      "statusControlRequest": 255,
+                      "controlType": "3",
+                      "OrderChargingSwitch": "1" if enable else "0"}
+        if _st and _et:
+            body["reserveStartTime"] = _st
+            body["NewReserveFinishTime"] = _et
+            if _cont is not None:
+                body["isContinue"] = str(_cont).strip() or "0"
+        elif enable:
+            # 开启：时间缺失时不能拿 00:00 顶上（会清掉车主原来的预约）
+            raise LiCommandError(
+                "未取到当前预约充电时间（车况还没刷新到预约设置），"
+                "为避免把已有预约覆盖成 00:00，本次开启已取消；"
+                "请等车况刷新后重试，或先在理想 App 里设好预约时间",
+                submitted=False,
+            )
         return self._sync_update(
-            EP_CHARGE_APPOINTMENT,
-            {"vin": self._vin,
-             "statusControlRequest": 255,
-             "controlType": "3",
-             "OrderChargingSwitch": "1" if enable else "0",
-             "reserveStartTime": _st,
-             "NewReserveFinishTime": _et},
+            EP_CHARGE_APPOINTMENT, body,
             ("预约充电 → 开启" if enable else "预约充电 → 关闭"))
+
+    def set_charge_appointment_window(
+        self, *, start: str | None = None, end: str | None = None
+    ) -> dict:
+        """改**预约充电的时间区间**（M 系专属同步端点；其余字段按当前值原样带回）。
+
+        ★ 2026-12-26（自检第 10 轮）：time 平台的「充电开始/结束时间」在 M 系
+          上会走 ``send_command("remote_charge_control")``，而 M 系的
+          M 系 cmdKey 映射表把该键折叠成 **"remote_charging_start"**
+          （官方「开始充电」独立 cmdKey），而它不在「需要 cmdData 的键」
+          白名单里 ⇒ cmdData 被整段丢弃。真实后果：车主在 HA 里只想把开始时间从
+          23:00 改成 22:00，**车会立刻开始充电**，而预约时间一点没改
+          （UI 还因为乐观更新显示新时间 —— 最典型的「看着成功」）。
+
+          正确通道就是本文件 ``set_charge_appointment()`` 用的那个同步端点
+          （``charge-appointment-update``）：它本来就接受
+          ``reserveStartTime`` / ``NewReserveFinishTime`` / ``isContinue``。
+          本方法只覆盖一个字段，另一侧时间、开关位、连续充电设置全部
+          按车况原值带回。
+
+        ★ 两条硬约束（与第 4 轮同一纪律，绝不拿假值顶上）：
+          ① 改一侧时间就必须知道**另一侧**时间 —— 取不到就拒绝下发，
+             否则会把另一侧写成服务端默认值（等于毁掉用户的整段预约）。
+          ② 预约开关当前状态未知时也拒绝 —— 它要和时间一起进同一个 body，
+             猜 "0/1" 等于顺手改掉用户的预约开关。
+        """
+        vss = (getattr(self, "_last_vss", None) or {})
+        cur_st = strict_hhmm((vss.get("charge_appointment_start") or {}).get("value"))
+        cur_et = strict_hhmm((vss.get("charge_appointment_end") or {}).get("value"))
+        new_st = strict_hhmm(start) if start is not None else cur_st
+        new_et = strict_hhmm(end) if end is not None else cur_et
+        if not (new_st and new_et):
+            raise LiCommandError(
+                "未取到完整的预约充电时间（车况还没刷新到预约设置），"
+                "另一侧时间未知时下发会把整段预约写坏，本次设置已取消；"
+                "请等车况刷新后重试，或先在理想 App 里设好预约时间",
+                submitted=False,
+            )
+        _on = (vss.get("charge_appointment") or {}).get("value")
+        if _on is None:
+            raise LiCommandError(
+                "未取到预约充电开关的当前状态（车况还没刷新），"
+                "本次改时间已取消（避免连预约开关一起写错）；"
+                "请等车况刷新后重试",
+                submitted=False,
+            )
+        body: dict = {
+            "vin": self._vin,
+            "statusControlRequest": 255,
+            "controlType": "3",
+            "OrderChargingSwitch": (
+                "1" if str(_on).strip() in ("1", "True", "true") else "0"),
+            "reserveStartTime": new_st,
+            "NewReserveFinishTime": new_et,
+        }
+        _cont = ((vss.get("__m01_appt_continue") or {}).get("value"))
+        if _cont is not None:
+            body["isContinue"] = str(_cont).strip() or "0"
+        return self._sync_update(
+            EP_CHARGE_APPOINTMENT, body,
+            f"预约充电时间 → {new_st}–{new_et}")
 
     def set_ac_appointment(self, body: dict) -> dict:
         """预约空调。

@@ -14,7 +14,10 @@ import iot2_settings as settings
 
 def _credential():
     signer = SigningKey.generate()
-    verify_key = "abcdef0123456789abcdef0123456789"
+    # ★ 2026-12-26（本 fork）：假 verifyKey 用「aabbccdd…」这种一眼假的重复形态，
+    #   而不是 abcdef0123456789… —— 后者形态上像真实设备号，会被
+    #   tests/test_no_real_data_leak.py 的 32 位 hex 规则当成疑似密钥。
+    verify_key = "aabbccddaabbccddaabbccddaabbccdd"
     secret = base64.b64encode(bytes(signer._signing_key)).decode()
     public = base64.b64encode(bytes(signer.verify_key)).decode()
     return f"{verify_key}|{secret}|{public}"

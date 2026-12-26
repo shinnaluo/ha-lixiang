@@ -2386,20 +2386,22 @@ def to_sensor_description(spec: SignalSpec):
     from homeassistant.components.sensor import SensorEntityDescription
     from homeassistant.const import EntityCategory
 
-    from .sensor import _DCLASS, _SCLASS, _UNITS
+    from .sensor import _DCLASS, _SCLASS, enum_get, unit_of
 
     kw: dict = {"key": spec.key, "name": spec.name}
     if spec.icon:
         kw["icon"] = spec.icon
-    if spec.device_class and spec.device_class in _DCLASS:
-        kw["device_class"] = _DCLASS[spec.device_class]
+    # ★ 2026-12-26（自检第 12 轮）：枚举名与单位都走 sensor 里的归一助手 ——
+    #   本表是机械生成的，混着小写写法的条目曾被精确匹配静默丢掉。
+    if (dc := enum_get(_DCLASS, spec.device_class)) is not None:
+        kw["device_class"] = dc
     # ★ 2026-10-14：_UNITS 里没有的单位**原样透传**。
     #   用例：充电效率的官方单位是 km/hr（车主实测确认），HA 的 UnitOfSpeed 只有 km/h；
-    #   原来会被静默丢掉 → 实体没有单位。
-    if spec.unit:
-        kw["native_unit_of_measurement"] = _UNITS.get(spec.unit, spec.unit)
-    if spec.state_class and spec.state_class in _SCLASS:
-        kw["state_class"] = _SCLASS[spec.state_class]
+    #   原来会被静默丢掉 → 实体没有单位。（规则已收敛到 sensor.unit_of）
+    if (u := unit_of(spec.unit)) is not None:
+        kw["native_unit_of_measurement"] = u
+    if (sc := enum_get(_SCLASS, spec.state_class)) is not None:
+        kw["state_class"] = sc
     # ★ 2026-10-02：保养项例外 —— 归诊断类（设备页折叠）但【默认启用】。
     #   理由：App 把「车辆保养」放在车辆健康页的显眼位置（5 项），
     #   是用户可见的主要功能，不该默认禁用让用户自己去开。

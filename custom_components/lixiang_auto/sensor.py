@@ -77,6 +77,41 @@ _SCLASS = {
 }
 
 
+# ★ 2026-12-26（自检第 12 轮）：声明表里的枚举名按**大小写/空白不敏感**查表。
+#
+#   事故形态（静默失败）：signals.py 是机械生成的表，历史条目里混着
+#   `state_class="total_increasing"` / `"measurement"` 这类小写写法，
+#   而查表是拿枚举名**精确匹配**的 → 那 12 条声明被静默丢弃：
+#   今日里程 / 今日电耗 / 陪伴里程 / 耗电行驶 / 陪伴天数 等实体根本没有
+#
+#   state_class ⇒ HA 不给它们建长时统计，能源面板/历史统计里查不到；
+#   而作者看表以为已经声明好了（比报错更难发现）。
+#   归一后生成器怎么写都不影响行为，仍只认表里已有的值（未知值照旧忽略，
+#   不会把拼错的枚举名硬塞给 HA）。
+def enum_key(raw) -> str:
+    """枚举名字符串归一：去空白 + 大写。"""
+    return str(raw or "").strip().upper()
+
+
+def enum_get(table: dict, raw):
+    """按归一后的枚举名查表；空/未知 → None。"""
+    if not raw:
+        return None
+    return table.get(enum_key(raw))
+
+
+def unit_of(raw):
+    """单位查表：认识的换成 HA 常量，**不认识的原样透传**。
+
+    与 signals.to_sensor_description 的规则一致 —— `km/hr`（充电效率的官方
+    单位）不在 HA 常量里，丢掉会让实体没有单位（2026-10-14 已修过一次）。
+    这里把两套描述来源（手写表 / 自动生成表）统一到同一条规则。
+    """
+    if not raw:
+        return None
+    return _UNITS.get(raw, raw)
+
+
 # ★ 诊断类实体（借自 huawei-auto-cloud 的 EntityCategory 用法）
 #   这些是"排查/元数据"类信息，不是日常关心的状态 →
 #   归入 HA 的「诊断」分组，设备页面自动折叠，界面清爽。
@@ -181,9 +216,12 @@ def _maint_attrs(o: dict) -> dict:
 def _mk(key, spec):
     name, dclass, unit, sclass, icon, cat = spec
     kw = dict(key=key, name=name, icon=icon)
-    if dclass in _DCLASS: kw["device_class"] = _DCLASS[dclass]
-    if unit in _UNITS: kw["native_unit_of_measurement"] = _UNITS[unit]
-    if sclass in _SCLASS: kw["state_class"] = _SCLASS[sclass]
+    # ★ 2026-12-26（自检第 12 轮）：三个元数据字段统一走归一/透传助手，
+    #   与 signals.to_sensor_description 用同一套规则（此前这里对未知单位
+    #   是 `if unit in _UNITS` 静默丢弃，两套来源规则不一致）。
+    if (dc := enum_get(_DCLASS, dclass)) is not None: kw["device_class"] = dc
+    if (u := unit_of(unit)) is not None: kw["native_unit_of_measurement"] = u
+    if (sc := enum_get(_SCLASS, sclass)) is not None: kw["state_class"] = sc
     # ★ 诊断类实体归入 EntityCategory.DIAGNOSTIC（设备页面折叠显示）
     #   ⚠️ 保养项的「默认启用」例外在 signals.py（真正生效的路径）
     if cat in _DIAGNOSTIC_CATS or key in _DIAGNOSTIC_KEYS:

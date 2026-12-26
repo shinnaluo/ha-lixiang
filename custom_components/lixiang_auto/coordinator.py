@@ -430,6 +430,12 @@ class LiCarCoordinator(DataUpdateCoordinator[dict]):
         return False             # 家人共享 / 试驾 / 邀请中等
 
     _OWNER_TTL = 6 * 3600.0       # 角色缓存 6 小时（角色极少变化）
+    #: ★ 2026-12-26：角色【未知】（探测失败 → None）也要退避缓存。
+    #:   旧实现要求 `owner is not None` 才命中缓存，于是「车辆列表一直取不到」
+    #:   时，每轮轮询、每次 _owner_only_skip 都重新打一次 get_vehicles ——
+    #:   恰恰在最该退避的失败场景下最猛（实测每轮 2~3 次 executor 调用）。
+    #:   取 5 分钟：既能止住刷屏，又能在服务端恢复后较快回到正常判定。
+    _OWNER_UNKNOWN_TTL = 300.0
 
     async def _is_owner_account(self) -> bool | None:
         """当前账号是否车主（异步包装：executor 调用 + 缓存）。
@@ -447,7 +453,9 @@ class LiCarCoordinator(DataUpdateCoordinator[dict]):
         now = _time.monotonic()
         if self._owner_cache is not None:
             owner, ts = self._owner_cache
-            if owner is not None and (now - ts) < self._OWNER_TTL:
+            # ★ 2026-12-26：None 也走缓存（短 TTL），见 _OWNER_UNKNOWN_TTL 注释。
+            ttl = self._OWNER_TTL if owner is not None else self._OWNER_UNKNOWN_TTL
+            if (now - ts) < ttl:
                 return owner
         owner = None
         if self.li_api is not None:

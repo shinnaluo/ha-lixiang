@@ -236,6 +236,14 @@ def map_realtime_state(res: Any) -> dict[str, dict]:
             put("charge_appointment_start", _st.strip())
         if isinstance(_et, str) and _et.strip():
             put("charge_appointment_end", _et.strip())
+        # ★ 2026-12-26（自检第 4 轮）：`isContinue`（连续充电/跨天续充）也读回来。
+        #   实测响应里就有它（见上方注释的 `"isContinue":true`），但此前没映射，
+        #   于是 `set_charge_appointment()` 切换开关时只能丢掉这个字段 —— 服务端
+        #   按默认值写回，车主设的「连续充电」会被重置。
+        #   `__` 前缀 = 内部键（同 `__m01_charge`），不进 SIGNALS、不建实体。
+        _cont = _int01(_appt.get("isContinue"))
+        if _cont is not None:
+            put("__m01_appt_continue", "1" if _cont else "0")
 
     # ★ 2026-10-12 新增：未达充电上限继续充电（**仅 M 系有**，见 signals.py）
     #   官方车型定义里这条能力只存在于 M01A/M01B（L 系整条标签不存在），

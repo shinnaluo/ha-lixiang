@@ -4,6 +4,66 @@
 
 ---
 
+## [1.8.8] — 2026-12-26
+
+本轮不改功能集，只做**代码自检与加固**：2026-12-26 00:00–08:00 夜间跑了一轮定时自检，
+每半小时查一类真实问题，共落地 16 处修复 + 12 个新测试文件（单测 2812 → 2999 passed / 23 skipped / 0 failed）。
+所有修复都对应车主能感知到的错误行为，逐条如下。
+
+### 车控错误行为（车主可感知）
+
+- **后视镜折叠开关方向统一为「on = 收起」**（`switch.py`）：实体名就是「后视镜折叠」，
+  打开它应该把镜子折起来。此前读侧按「on = 展开」写，与写侧 `ctrlValue`（收起 = `"OFF"`，
+  APK `remoteVehCloseRearMirro` 原值）相反 —— 点「打开」镜子确实收起，但状态回读被判成 off，
+  150 秒乐观 TTL 一到开关自己弹回关。现两侧同为 on = 收起。
+- **空调调温失败后乐观温度不回滚**（`climate.py`）：失败分支只清 `_optimistic_on/_mode`，
+  漏了 `_optimistic_temp` → 命令失败后 `target_temperature` 仍显示没发出去的温度（TTL 150s）。
+- **车窗满开显示 99%**（`cover.py`）：车端满开值是 99，原样透出 → HA 永远显示 99%、滑条差一格。
+  新增 `ha_window_position()` 把 ≥99 折成 100，读写两侧共用（保证乐观值比较同刻度）。
+- **预约充电会覆盖车主时刻表**：M 系同步端点取不到时间就 `or "00:00"`（→ 把 `00:00–00:00`
+  写进服务端、预约被清零且界面显示成功）；X 系 HTTP 分支硬编码 `23:00–08:00 + 低价充电`。
+  两者都改为「配置不全就拒绝下发」+ `isContinue` 按车况原值带回（`li_api.set_charge_appointment*`、
+  `mesh_settings.schedule_body`、`switch.py`、`time.py`）。
+- **M 系改「充电时间」被折叠成「开始充电」**（`time.py`/`li_api.py`）：M 系会先被改道到
+  send-command，而 `remote_charge_control` 在 M 系 cmdKey 映射里是「开始充电」独立键 →
+  cmdData 整段丢弃，车主只想把开始时间 23:00 改 22:00，**车会立刻开始充电**且预约时间没改。
+  现 M 系走专用预约端点 `set_charge_appointment_window()`，只覆盖填了的那一侧。
+- **二元传感器「非空即真」**（`binary_sensor.py`）：`bool(val)` 兜底让 `"0.0"`/`"false"` 都判成真
+  → 未插枪显示已插、已落锁显示未落锁、后视镜加热 `"false"` 显示加热中。新增 `coerce_flag_number()`
+  （布尔/整数/浮点/数字串/小数串/真值词归一，认不出返回 None → unknown）；顺带修正尾门口径
+  （`n not in (0,2,3)`，与 App 规则一致）。
+- **定位坐标类型不安全**（`device_tracker.py`）：坐标是字符串时 `latitude` 原样透出 →
+  HA 地图/zone 判定 TypeError、实体报错；非数字串还会让实体 unavailable。现一次转 float 并写回，
+  转换失败/NaN/inf/越界统一走「定位无效」+ 计数，不再抛异常。
+- **车控失败提示丢部件名**（`li_api.label_command_error`）：只包装 `LiCommandError`，
+  而最常见的 HTTP/网络/服务端 `{"ok":false}` 抛的是父类 `LiApiError` → 车主只看到裸报文
+  （如 `HTTP 502`），看不出是哪个控件；且多层标注会叠成「空调：空调：…」。现覆盖 `LiApiError`、
+  保留具体类型与原文，并做幂等去重（`ValueError`/`KeyError` 等代码缺陷仍原样返回）。
+- **12 条 `state_class` 被静默丢弃**（`sensor.py`/`signals.py`）：声明表里 12 条写成小写
+  `"total_increasing"`/`"measurement"`/`"total"`，而映射表键是大写枚举名、用精确匹配 →
+  这些实体根本没有 state_class，HA 不建长时统计、能源面板/历史曲线查不到数。现加
+  `enum_key()/enum_get()/unit_of()` 容错（大小写、未知单位透传，拼错仍忽略）。
+- **角色未知（None）不退避**（`coordinator.py`）：`_is_owner_account` 只在角色非 None 时命中缓存，
+  持续失败会变成每 60 秒重打 2~3 次 `get_vehicles`。现加 `_OWNER_UNKNOWN_TTL = 300s`。
+- **`probe_send_command` 被定义 4 次**（`li_api.py`）：前三份是 1759 字节逐字复制、永不生效，
+  且只有最后一份带 LiMesh 守卫 → 改前三份等于白改。已删前三份并加防重复定义测试。
+- **日志卫生**（`li_api.py`）：三行 debug 残留字面 `{d}`（logging 只做 %-格式化），会打成
+  「{d}ct=3 code=0 ...」。
+- **`diagnostics` 在事件循环里同步 `open()`**（`diagnostics.py`）：manifest 缓存只解决重复读、
+  不解决首次读 → 改走 `hass.async_add_executor_job`。
+
+### 测试/工程
+
+- 新增 12 个测试文件（折叠语义、二元取值归一、坐标归一、枚举大小写、车控错误文案、
+  预约充电守卫、充电时间分流、日志格式、diagnostics 卸载、角色负缓存、车窗刻度、防重复定义），
+  单测 2812 → 2999。
+- 修 `tests/conftest.py` 的 stdlib 遮蔽（集成目录自带 `select.py`/`secrets.py`/`time.py`，
+  把 stdlib 同名模块挡在后面 → `numpy.random` 的 `from secrets import randbits` 直接 ImportError）。
+- `scripts/li-release.sh` 可执行位补成 100755（fresh clone 后 `test_pr_guard.py` 才会过）。
+- 排除本地真实密钥/公钥形态误报（LiMesh 网关**公钥**加白名单）。
+
+---
+
 ## [1.8.7] — 2026-12-23
 
 合并上游 `222bee51 → 9b0926cd`（12 个提交 / 13 个文件，上游 1.8.7 → 1.8.10，PR #177–#180）。

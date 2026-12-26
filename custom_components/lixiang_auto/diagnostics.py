@@ -70,8 +70,32 @@ def _mask_vin(v: Any) -> str | None:
     return "***" + s[-6:]
 
 
-# manifest.json 只在模块导入后读一次（后续走内存缓存）
+# manifest.json 读一次后缓存（后续走内存缓存）
 _MANIFEST_CACHE: dict[str, Any] = {}
+
+
+def _read_manifest() -> dict[str, Any]:
+    """读 manifest.json —— **同步函数**，必须由调用方送进 executor。
+
+    ★ 2026-12-26（本轮自检）：原实现把 open() 直接写在
+      async_get_config_entry_diagnostics 里，靠 _MANIFEST_CACHE 只读一次。
+      但「只读一次」不等于「不阻塞事件循环」：第一次下载诊断仍然是在
+      事件循环里同步 open() 文件，HA 会记一条
+      「Detected blocking call to open inside the event loop」。
+      既有守护测试（tests/test_blocking_and_derived_20261010.py）只断言
+      「有 _MANIFEST_CACHE」，没断言 open 真的离开了事件循环 → 漏了这个点。
+    """
+    if _MANIFEST_CACHE:
+        return _MANIFEST_CACHE
+    try:
+        import json as _json
+        import os as _os
+        mp = _os.path.join(_os.path.dirname(__file__), "manifest.json")
+        with open(mp, encoding="utf-8") as fh:
+            _MANIFEST_CACHE.update(_json.load(fh))
+    except Exception:  # noqa: BLE001
+        pass
+    return _MANIFEST_CACHE
 
 
 async def async_get_config_entry_diagnostics(
@@ -88,19 +112,9 @@ async def async_get_config_entry_diagnostics(
     vss = coord_data.get("vss") or {}
 
     # ---- 集成版本 ----
-    # ★ 2026-10-10 修：manifest.json 在模块导入时读一次并缓存。
-    #   此前在事件循环里 open() 文件 → HA blocking-call 告警（实测）。
-    manifest: dict[str, Any] = _MANIFEST_CACHE
-    if not manifest:
-        try:
-            import json as _json
-            import os as _os
-            mp = _os.path.join(_os.path.dirname(__file__), "manifest.json")
-            with open(mp, encoding="utf-8") as fh:
-                manifest = _json.load(fh)
-            _MANIFEST_CACHE.update(manifest)
-        except Exception:  # noqa: BLE001
-            pass
+    # ★ 2026-12-26：真正把 open() 挪出事件循环（走 executor）。
+    #   2026-10-10 那次只加了内存缓存，首次调用仍在循环里阻塞。
+    manifest: dict[str, Any] = await hass.async_add_executor_job(_read_manifest)
 
     # ---- coordinator 状态 ----
     coord_info: dict[str, Any] = {

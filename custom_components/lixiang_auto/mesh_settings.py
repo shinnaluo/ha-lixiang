@@ -49,6 +49,39 @@ def value(key, signal):
     return {"true": "1", "false": "0"}.get(text.lower(), text)
 
 
+def schedule_body(key, target, state):
+    """生成「预约充电」（controlType='3'）请求体 —— **两条通道共用**。
+
+    ★ 2026-12-26（自检第 5 轮）：抽出来的原因
+      LiMesh 通道（`command()`）一直守卫「配置不完整，未发送」，而 X 系
+      HTTP 通道（`switch.py` 的 `__SCHEDULED__` 分支）却用硬编码兜底
+      （模式 "2"、23:00–08:00、isContinue "0"）—— 车况里缺这些信号时点开关，
+      就会拿**假的预约**覆盖车主已设的时刻表，且看起来成功。
+      现在两条通道走同一份校验 + 同一份 body 生成，不会再漂移。
+
+    校验：开关 0/1、模式 0/1/2、起止时间必须都是有效值，否则直接拒绝下发。
+    `isContinue` 目前无 VSS 可读来源 → 仍固定 0（不凭空编）。
+    """
+    new = {**state, key: target} if key in SCHEDULE else dict(state)
+    if (
+        key not in SCHEDULE
+        or new.get(SWITCH) not in ("0", "1")
+        or new.get(MODE) not in ("0", "1", "2")
+        or not new.get(START)
+        or not new.get(END)
+    ):
+        raise HomeAssistantError("预约充电配置不完整，未发送")
+    return {
+        "statusControlRequest": 255,
+        "controlType": "3",
+        "OrderChargingSwitch": new[SWITCH],
+        "OrderChargingMode": new[MODE],
+        "reserveStartTime": new[START],
+        "NewReserveFinishTime": new[END],
+        "isContinue": 0,
+    }
+
+
 def command(key, target, state, extra):
     if key == PHOTO:
         return "mobileVehSvm", {
@@ -68,22 +101,7 @@ def command(key, target, state, extra):
             "batteryInsulation": target,
         }
     new = {**state, key: target}
-    if (
-        key not in SCHEDULE
-        or new.get(SWITCH) not in ("0", "1")
-        or new.get(MODE) not in ("0", "1", "2")
-        or not new.get(START)
-        or not new.get(END)
-    ):
-        raise HomeAssistantError("预约充电配置不完整，未发送")
-    data.update(
-        controlType="3",
-        OrderChargingSwitch=new[SWITCH],
-        OrderChargingMode=new[MODE],
-        reserveStartTime=new[START],
-        NewReserveFinishTime=new[END],
-        isContinue=0,
-    )
+    data.update(schedule_body(key, target, state))
     # Preserve a second slot. A single HA time cannot describe two active slots.
     if any(extra.values()):
         slots = _parse_reserve_slots(extra.get("reserveTimeStatue"))

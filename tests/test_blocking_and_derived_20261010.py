@@ -101,7 +101,48 @@ class TestDiagnosticsNoBlockingOpen:
     def test_manifest_read_is_cached(self):
         src = _src("diagnostics.py")
         assert "_MANIFEST_CACHE" in src, "manifest 读取未做模块级缓存"
-        assert "_MANIFEST_CACHE.update(manifest)" in src
+        assert "_MANIFEST_CACHE.update(" in src
+
+    def test_manifest_open_is_off_event_loop(self):
+        """★ 2026-12-26：光有缓存不够 —— 首次调用仍在循环里 open。
+
+        这里用 AST 精确检查：async_get_config_entry_diagnostics 的函数体里
+        不得出现 `open(...)` 调用，且必须把读取交给
+        hass.async_add_executor_job(_read_manifest)。
+        """
+        import ast
+        tree = ast.parse(_src("diagnostics.py"))
+        fn = next(n for n in ast.walk(tree)
+                  if isinstance(n, ast.AsyncFunctionDef)
+                  and n.name == "async_get_config_entry_diagnostics")
+        opens = [n.lineno for n in ast.walk(fn)
+                 if isinstance(n, ast.Call)
+                 and isinstance(n.func, ast.Name) and n.func.id == "open"]
+        assert not opens, (
+            f"async 函数体里仍在事件循环里 open()：行 {opens}"
+            "（HA 会记 Detected blocking call to open）")
+        executor_calls = [
+            n for n in ast.walk(fn)
+            if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute)
+            and n.func.attr == "async_add_executor_job"
+            and n.args and isinstance(n.args[0], ast.Name)
+            and n.args[0].id == "_read_manifest"
+        ]
+        assert executor_calls, "manifest 读取未走 hass.async_add_executor_job(_read_manifest)"
+        # 顺带：整个集成里 async def 内不得直接 open()
+        bad = []
+        for f in sorted(CC.rglob("*.py")):
+            if "__pycache__" in str(f):
+                continue
+            t = ast.parse(f.read_text(encoding="utf-8"))
+            for n in ast.walk(t):
+                if isinstance(n, ast.AsyncFunctionDef):
+                    for sub in ast.walk(n):
+                        if (isinstance(sub, ast.Call)
+                                and isinstance(sub.func, ast.Name)
+                                and sub.func.id == "open"):
+                            bad.append(f"{f.name}:{sub.lineno} {n.name}")
+        assert not bad, f"async 函数里同步 open()：{bad}"
 
 
 class TestRoleCacheIsolation:

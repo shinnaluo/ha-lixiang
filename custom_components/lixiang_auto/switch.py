@@ -58,7 +58,8 @@ from .const import CONF_VIN, DOMAIN, LOGGER_NAME
 from .gate import require_control
 from .entity_helper import route_id_of_vin
 from .device import build_device_info
-from .li_api import LiApiError, job_channel_readonly_attrs
+from .li_api import (LiApiError, ensure_job_channel_supported,
+                     job_channel_readonly_attrs)
 
 _LOGGER = logging.getLogger(LOGGER_NAME)
 
@@ -265,6 +266,7 @@ SWITCHES = (
     #     cmdData = {"ctrlType":"FOLD", "ctrlValue":"ON"(展开)/"OFF"(收起)}
     #     expireAt = 0x7530 = 30000ms（30 秒超时）
     #   状态源：mirror_left / mirror_right（LRearMirro/RRearMirro，**1=收起、0=展开**）
+    #   ★ 语义：on = 收起（折叠）—— 实体名即「后视镜折叠」，打开 = 把镜子折起来
     #   ★ 车型匹配：该能力表没有"后视镜折叠"开关（App 认为全系标配）→
     #     改为**状态信号存在性门控**：车机能上报折叠状态才创建该实体，
     #     手动折叠镜的老车自然不出现（见 setup 里的 _mirror_fold_supported）
@@ -484,13 +486,13 @@ class LiCarSwitch(CoordinatorEntity, SwitchEntity):
                 _vals = [x for x in (_l2, _r2) if x is not None]
 
 
-                # ★ on = 展开（用户要求：打开 = 展开，与其他开关"打开=功能开启"同向）
+                # ★ on = 收起（折叠）—— 实体名就叫「后视镜折叠」，打开 = 把镜子折起来
 
 
-                #   任一镜子收起 → off；两路都展开 → on
+                #   任一镜子收起 → on；两路都展开 → off
 
 
-                vss_val = ((not any(_vals)) if _vals else None)
+                vss_val = (any(_vals) if _vals else None)
             elif self._control_type == "__ABAT_VENT__":
                 # ★ 前排通风：App/VSS 均无状态回读 → 只能靠乐观态
                 #   （last_command_result 会记录服务端 pushState 作为佐证）
@@ -555,7 +557,7 @@ class LiCarSwitch(CoordinatorEntity, SwitchEntity):
                 "cmd_key": "rmCtrl",
                 "cmd_data_协议": '收起={"ctrlType":"FOLD","ctrlValue":"OFF"} / 展开="ON"',
                 "cmd_data_来源": "APK 反编译 XVehicleJobHelper.remoteVehOpen/CloseRearMirro（8.27.0）",
-                "状态语义": "on = 展开（LRearMirro=0），off = 收起（=1）",
+                "状态语义": "on = 收起（LRearMirro=1），off = 展开（=0）",
                 "实车验证": "⚠️ 待验证（需真车点一次；无法由自动化代劳）",
             })
         elif self._control_type == "__ABAT_VENT__":
@@ -680,24 +682,29 @@ class LiCarSwitch(CoordinatorEntity, SwitchEntity):
             #     controlType='3', OrderChargingSwitch, OrderChargingMode,
             #     reserveStartTime, NewReserveFinishTime, isContinue
             #   这里读当前模式/时间，只改开关位。
-            import time as _t
-            vss = (self.coordinator.data or {}).get("vss", {})
+            #
+            #   ★ 2026-12-26（自检第 5 轮）：此前这里全是**硬编码兜底** ——
+            #     模式 `"2"`、`23:00`–`08:00`、`isContinue "0"`。也就是说车况里
+            #     缺这些信号（还没刷到 / 该车没这帧）时，点一下开关就把
+            #     `23:00–08:00 + 低价充电 + 不连续` 写进服务端，车主自己的
+            #     预约时刻表被覆盖，界面还显示成功。而 LiMesh 通道
+            #     （`mesh_settings.command`）早就守卫「配置不完整，未发送」。
+            #   → 现在两条通道共用 `mesh_settings.schedule_body()`：校验同一套，
+            #     body 同一套；缺值就明确报「预约充电配置不完整，未发送」。
+            # ⚠️ 顺序：先校验【通道】再校验【配置】。反了会把「该车/该设置
+            #   未启用 LiMesh、HTTP 通道不支持」误报成「配置不完整」，车主就
+            #   不知道该去改集成选项。这里与实体属性里的只读原因逐字一致。
+            ensure_job_channel_supported("remote_charge_control")
 
-            def _raw(k: str, dflt: str) -> str:
-                sig = vss.get(k) or {}
-                v = sig.get("value")
-                return str(v).strip('"') if v is not None else dflt
+            from .mesh_settings import schedule_body, value as _mval
 
+            vss = (self.coordinator.data or {}).get("vss", {}) or {}
+            _state = {k: _mval(k, vss.get(k)) for k in
+                      ("scheduled_charge_start", "scheduled_charge_end",
+                       "charge_order_mode", "scheduled_charge_switch")}
             cmd_key = "remote_charge_control"
-            cmd_data = {
-                "statusControlRequest": 255,
-                "controlType": "3",
-                "OrderChargingSwitch": "1" if level != 0 else "0",
-                "OrderChargingMode": _raw("charge_order_mode", "2"),
-                "reserveStartTime": _raw("scheduled_charge_start", "23:00"),
-                "NewReserveFinishTime": _raw("scheduled_charge_end", "08:00"),
-                "isContinue": "0",
-            }
+            cmd_data = schedule_body(
+                "scheduled_charge_switch", "1" if level != 0 else "0", _state)
         elif self._control_type == "__INSULATION__":
             # ★ 电池保温（充电保温）—— **按车型分派**（2026-10-18）
             #
@@ -756,12 +763,13 @@ class LiCarSwitch(CoordinatorEntity, SwitchEntity):
             cmd_data = {"ctrlType": "HEAT", "ctrlValue": "ON" if level != 0 else "OFF"}
         elif self._control_type == "__RM_FOLD__":
             # ★ 后视镜折叠/展开：cmdKey=rmCtrl，仅 ctrlType 与加热不同（APK 实证）
-            #   开关语义：on = 收起（folded），off = 展开
-            #   ⚠️ 与后视镜加热共用 rmCtrl → 属长命令通道（jobExpire 900s）
+            #   语义：on = 收起（折叠）/ off = 展开，与读侧 is_on 同向
+            #   APK 原值：收起 = "OFF"，展开 = "ON"（remoteVehOpen/CloseRearMirro）
+            #   ⚠️ 与后视镜加热共用 rmCtrl → 长命令通道（jobExpire 900s）
             cmd_key = "rmCtrl"
             cmd_data = {
                 "ctrlType": "FOLD",
-                "ctrlValue": "OFF" if level != 0 else "ON",   # 收起=OFF/展开=ON（App 原值）
+                "ctrlValue": "OFF" if level != 0 else "ON",   # 收起=OFF / 展开=ON（App 原值）
             }
         elif self._control_type == "__ABAT_VENT__":
             # ★ 前排通风：cmdKey=ssCtrl，ctrlType=ABS（APK 实证 remoteVehAbatVentControl）

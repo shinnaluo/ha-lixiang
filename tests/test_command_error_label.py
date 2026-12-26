@@ -201,3 +201,66 @@ class TestHermesEncodingLesson:
         """说明为什么**不**引入那张 541KB 的表（否则后人会想"为什么不直接用"）。"""
         s = _read(LI_API)
         assert "541" in s or "KB" in s, "没说明不引入 VSS 表的原因"
+
+
+class TestNonCommandHaErrorAlsoLabeled:
+    """★ 2026-12-26（自检第 11 轮）：HTTP / 网络层失败也要带部件名。
+
+    这类错误抛的是 `LiApiError`（`LiCommandError` 的**父类**）：
+      · `li_api._request` 里 `: HTTP {status}` / `invalid JSON`
+      · `send_command` 的唤醒、轮询超时
+      · `number.py` 的同步端点返回 `{"ok": false}` 后重新抛出的 `LiApiError`
+    此前 `label_command_error` 只包装 `LiCommandError`，父类被「非车控错误
+    原样返回」的分支一起放过 → 车主点「充电盖」遇到网关 502 时，HA 只显示
+    `POST /xxx: HTTP 502 Bad Gateway`，看不出是哪个控件（正是本函数存在的理由）。
+    """
+
+    def test_api_error_gets_label_and_keeps_type(self):
+        m = _label_module()
+        err = m.LiApiError("POST /veh/cmd/send: HTTP 502 Bad Gateway")
+        out = m.label_command_error("充电盖", err)
+        assert isinstance(out, m.LiApiError), "类型丢了（自动化里按类型判断会失效）"
+        assert str(out).startswith("充电盖："), "部件名没进消息"
+        assert "HTTP 502" in str(out), "原始错误信息丢了"
+        assert str(err) == "POST /veh/cmd/send: HTTP 502 Bad Gateway", "原错误被改坏"
+
+    def test_plain_ha_error_untouched(self):
+        """★ 范围只到 LiApiError：外部 HomeAssistantError（如门禁「车控已禁用」）
+        本来就写清了原因，再套一层部件名只会变啰嗦。"""
+        m = _label_module()
+        from homeassistant.exceptions import HomeAssistantError
+
+        err = HomeAssistantError("车控已禁用，请先在集成选项里开启车控")
+        assert m.label_command_error("车锁", err) is err
+
+    def test_non_ha_error_still_untouched(self):
+        """ValueError 这类是代码缺陷，不该被包装成用户提示（既有契约）。"""
+        m = _label_module()
+        err = KeyError("vss")
+        assert m.label_command_error("车锁", err) is err
+
+    def test_idempotent_for_api_error(self):
+        """实体层与通道层都调本函数时不能变成「车锁：车锁：…」。"""
+        m = _label_module()
+        once = m.label_command_error("车锁", m.LiApiError("boom"))
+        twice = m.label_command_error("车锁", once)
+        assert str(twice) == str(once)
+        assert str(twice).count("车锁") == 1
+
+    def test_idempotent_for_command_error(self):
+        m = _label_module()
+        err = m.LiCommandError("x", request_id="r1", result_code=-2, push_state=7)
+        once = m.label_command_error("空调", err)
+        twice = m.label_command_error("空调", once)
+        assert str(twice) == str(once)
+        assert str(twice).count("空调") == 1
+        # 去重不能把结构化字段弄丢
+        assert twice.result_code == -2 and twice.push_state == 7
+        assert twice.request_id == "r1"
+
+    def test_other_label_still_applied(self):
+        """不同部件名再包一层是合理的（外层是「车控」、内层是具体部件）。"""
+        m = _label_module()
+        inner = m.label_command_error("充电盖", m.LiApiError("boom"))
+        outer = m.label_command_error("车控", inner)
+        assert str(outer).startswith("车控：充电盖：")

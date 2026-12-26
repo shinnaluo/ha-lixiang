@@ -759,6 +759,13 @@ class TestCoordinatorAttrsAllDeclared:
         src = (PKG / "coordinator.py").read_text(encoding="utf-8")
         # ① 初始化声明：self._xxx = / self._xxx: T = ...
         declared = set(_re.findall(r"self\.(_[A-Za-z0-9_]+)\s*(?::[^=]+)?=", src))
+        # ①b 类级常量（`_OWNER_TTL = 6 * 3600.0` 这类）：同样算「已声明」，
+        #    只是不在 __init__ 里。旧实现靠上面那条正则【跨行意外匹配】才没误报
+        #    （`self._OWNER_TTL:` 后跟若干行直到下一个 `=` 也算一次 "self.x=" ），
+        #    2026-12-26 把用法改成 `self._OWNER_TTL if ... else ...` 后立刻误报
+        #    —— 这里显式收下类级常量，不再依赖巧合。
+        declared |= set(_re.findall(r"^\s{4}(_[A-Za-z0-9_]+)\s*(?::[^=]+)?=",
+                                    src, _re.M))
         # ② 类里定义的方法名
         methods = set(_re.findall(r"^\s{4}def (_[A-Za-z0-9_]+)\(", src, _re.M))
         methods |= set(_re.findall(r"^\s{4}async def (_[A-Za-z0-9_]+)\(", src, _re.M))

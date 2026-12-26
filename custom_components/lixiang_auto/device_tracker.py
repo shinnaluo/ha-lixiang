@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 
 from homeassistant.components.device_tracker import TrackerEntity
 from homeassistant.config_entries import ConfigEntry
@@ -123,11 +124,34 @@ class LiCarTracker(CoordinatorEntity, TrackerEntity):
             _LOGGER.debug("定位无效 (v=%s)", loc.get("v"))
             self._invalid_count += 1
             return None
-        # ② 坐标合法性
-        lat, lon = float(loc["lat"]), float(loc["lon"])
+        # ② 坐标合法性与类型归一
+        #   ★ 2026-12-26（自检第 13 轮）：这里原先只 `float()` 求一遍用于
+        #     校验，**解析结果里的 lat/lon 仍是原始类型**，而实体属性
+        #     `latitude` / `longitude` 直接 `loc.get("lat")` 抛出。
+        #     服务端一旦把坐标写成字符串（JSON 里 "lat":"28.014"），
+        #     HA 的 zone 判定（`lat >= zone.min_lat`）就会 TypeError，
+        #     实体每次刷新都报错；非数字字符串更会让 `float()` 抛
+        #     ValueError，把整个实体打成不可用 —— 本该显示 unknown。
+        #     故一次转成 float、写回解析结果，转换失败按「定位无效」处理。
+        try:
+            lat = float(loc["lat"])
+            lon = float(loc["lon"])
+        except (KeyError, TypeError, ValueError):
+            _LOGGER.debug("定位坐标无法解析: lat=%r lon=%r",
+                          loc.get("lat"), loc.get("lon"))
+            self._invalid_count += 1
+            return None
+        # NaN/inf 是脏数据，先挡掉 —— 否则 `-90 <= nan` 恒假，会被下面
+        # 报成「坐标越界」，排查时误导
+        if not (math.isfinite(lat) and math.isfinite(lon)):
+            _LOGGER.debug("定位坐标非有限数: lat=%r lon=%r", lat, lon)
+            self._invalid_count += 1
+            return None
         if not (-90 <= lat <= 90 and -180 <= lon <= 180):
             _LOGGER.warning("定位坐标越界: %s,%s", lat, lon)
+            self._invalid_count += 1
             return None
+        loc["lat"], loc["lon"] = lat, lon
         # ③ 可选：漂移过滤
         if DRIFT_GUARD and self._last_ll:
             if _haversine_m(self._last_ll, (lat, lon)) > MAX_JUMP_M:

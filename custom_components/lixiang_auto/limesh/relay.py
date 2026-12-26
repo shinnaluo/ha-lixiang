@@ -10,6 +10,9 @@ from nacl.bindings import crypto_secretbox_easy
 from .boxstream import BoxStreamReader, BoxStreamWriter
 from .shs import ShsClient, ZERO_NONCE
 
+#: 理想 LiMesh 网关（SS3/SS4）的**服务端公钥** —— 公钥不是密钥，
+#: 客户端内置它只用于校验握手对象确实是官方网关（App 里同样是明文常量）。
+#: 已在 tests/test_no_real_data_leak.py 的 APP_PUBLIC_PREFIXES 里登记。
 SERVER_PUBLIC_KEY = bytes.fromhex(
     "bb3b185513026792a719ed7b4b63dc7868f46fbf537712e95d2e24db23fb79a4"
 )

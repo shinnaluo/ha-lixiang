@@ -22,6 +22,54 @@ from .device import build_device_info
 
 _LOGGER = logging.getLogger(LOGGER_NAME)
 
+# ★ 2026-12-26（自检第 14 轮）：VSS 原始值的归一表。
+#   服务端把车端数值当字符串回来（"0"/"1"/"2"，偶发小数形态 "0.0"），
+#   布尔量也可能以 "true"/"false" 出现。is_on 原先直接 `int(val)`，
+#   失败后退到 `bool(val)` —— 而**任何非空字符串都是真**：
+#     "0.0" / "false" / "off" 全被读成「开启/未落锁/已插入」，
+#   正是旧 PLUGGED 误报（未插枪显示已插）同一类的假阳。
+_TRUE_WORDS = frozenset({"true", "on", "yes", "open", "opened"})
+_FALSE_WORDS = frozenset({"false", "off", "no", "closed", "close", ""})
+
+
+def coerce_flag_number(val: object) -> int | None:
+    """把二元传感器的原始值归一成整数；认不出的返回 None（→ unknown）。
+
+    接受的形态：
+      · 布尔                True→1 / False→0
+      · 整数/浮点            1 → 1，0.0 → 0（浮点截断，故意不做四舍五入：
+                            3.9 这类异常值语义上仍属「非 0」）
+      · 数字字符串          "2" → 2，" 1 " → 1
+      · 小数形态字符串      "0.0" → 0，"2.0" → 2（旧实现会落到 bool() → True）
+      · 真值词              true/on/yes/open/opened → 1
+                            false/off/no/closed/close/空串 → 0
+      · 其他（含 None、中文状态串、NaN）→ None（让实体显示 unknown，
+                            而不是凭「非空即真」猜一个开启）
+    """
+    if isinstance(val, bool):
+        return 1 if val else 0
+    if isinstance(val, (int, float)):
+        try:
+            return int(val)
+        except (ValueError, OverflowError):   # NaN / inf
+            return None
+    if isinstance(val, str):
+        text = val.strip()
+        low = text.lower()
+        if low in _TRUE_WORDS:
+            return 1
+        if low in _FALSE_WORDS:
+            return 0
+        try:
+            return int(text)
+        except ValueError:
+            pass
+        try:
+            return int(float(text))
+        except (ValueError, OverflowError):
+            return None
+    return None
+
 # kind 决定值的语义:
 #   lock   : 0=已锁, 非0=未锁   → on = 未落锁
 #   door   : 0=关闭, 非0=打开   → on = 打开
@@ -226,17 +274,10 @@ class LiCarBinarySensor(CoordinatorEntity, BinarySensorEntity):
             except (TypeError, ValueError, AttributeError):
                 return None
 
-        # 布尔直读
-        if isinstance(val, bool):
-            return val
-
-        try:
-            n = int(val)
-        except (TypeError, ValueError):
-            try:
-                return bool(val)
-            except Exception:  # noqa: BLE001
-                return None
+        # 归一成整数（布尔/浮点串/真值词/数字串）；认不出的 → unknown
+        n = coerce_flag_number(val)
+        if n is None:
+            return None
 
         if sem == Semantics.LOCKED:
             return n != 0                     # 0=已落锁 → on=未落锁
@@ -257,11 +298,15 @@ class LiCarBinarySensor(CoordinatorEntity, BinarySensorEntity):
             lock_sig = (self.coordinator.data or {}).get("vss", {}).get(
                 self.entity_description.key.replace("door_trunk", "lock_trunk"))
             if lock_sig and lock_sig.get("value") is not None:
-                try:
-                    return int(lock_sig["value"]) != 0
-                except (TypeError, ValueError):
-                    pass
-            return n != 0 if n in (0, 1) else (n == 1)
+                lock_n = coerce_flag_number(lock_sig["value"])
+                if lock_n is not None:
+                    return lock_n != 0
+            # ★ 2026-12-26（自检第 14 轮）：原写法
+            #   `return n != 0 if n in (0, 1) else (n == 1)`
+            #   两个分支恒等（n in (0,1) 时 n != 0 就等价于 n == 1），
+            #   整句塌缩成 `n == 1` —— 与上面抄来的 App 规则不一致：
+            #   App 只把 0/2/3 当「关」，其它值（含未知 4/5）一律算「开」。
+            return n not in (0, 2, 3)
 
         if sem == Semantics.PLUGGED:
             # ★ 2026-10-11 androguard 反汇编实证（LXLiMeshStateDelegate 四处一致：

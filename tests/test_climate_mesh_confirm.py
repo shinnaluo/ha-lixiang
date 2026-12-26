@@ -4,6 +4,10 @@
   · 只有「已提交但回执未知」（err.submitted is True，结构化标志）才尝试回读确认；
     「未发送」（submitted is False）或其它错误 → 不确认，直接报错。
   · 回读确认要求：发前状态 == 目标的反面，且新 ts 比发前更新（不把旧状态当成功）。
+  · ★ 2026-12-26（自检第 2 轮）：命令失败时乐观状态必须整体回滚 —— 含
+    `_optimistic_temp`。`async_set_temperature` 会**先**写乐观温度再下发
+    （因为「空调当前关着」的分支本来就只记录不外发），所以失败分支只清
+    on/mode 会让 UI 在 OPTIMISTIC_TTL 秒内继续显示那个**没发出去**的设定温度。
 """
 from __future__ import annotations
 
@@ -173,3 +177,51 @@ def test_confirm_requires_opposite_before_state(climate):
     assert asyncio.run(ent._confirm_ac_switch((True, "2026-12-23T10:00:00"), True)) is False
     assert asyncio.run(ent._confirm_ac_switch((None, ""), True)) is False
     assert asyncio.run(ent._confirm_ac_switch((False, ""), True)) is False
+
+
+# ---------------------------------------------------------------------------
+# ★ 2026-12-26（自检第 2 轮）：失败时乐观温度也要回滚
+# ---------------------------------------------------------------------------
+
+def _make_full(climate, api, ac_on="1"):
+    """_make 的完整版：补齐 __init__ 里那些乐观状态字段。"""
+    ent = _make(climate, api, ac_on=ac_on)
+    ent._optimistic_on = None
+    ent._optimistic_mode = None
+    ent._optimistic_temp = None
+    ent._optimistic_until = 0.0
+    return ent
+
+
+def test_failed_set_temperature_does_not_show_new_temp(climate):
+    """调温下发失败 → target_temperature 不能停在那个没生效的值。"""
+    li = sys.modules["lixiang_auto.li_api"]
+    err = li.LiCommandError("命令执行失败 (remoteVehACSmartControl)", submitted=False)
+    api = types.SimpleNamespace(mesh_enabled=False,
+                                send_command=MagicMock(side_effect=err))
+    ent = _make_full(climate, api, ac_on="1")   # 空调在运行 → 会真下发
+
+    async def _run():
+        await ent.async_set_temperature(temperature=20)
+
+    with pytest.raises(li.LiCommandError):
+        asyncio.run(_run())
+    assert ent._optimistic_temp is None
+    assert ent.target_temperature == climate.DEFAULT_TEMP
+
+
+def test_failed_turn_off_rolls_back_all_optimistic(climate):
+    """关空调失败 → 不能显示 OFF，也不能留着乐观温度。"""
+    li = sys.modules["lixiang_auto.li_api"]
+    err = li.LiCommandError("命令执行失败 (remoteVehACSmartControl)", submitted=False)
+    api = types.SimpleNamespace(mesh_enabled=False,
+                                send_command=MagicMock(side_effect=err))
+    ent = _make_full(climate, api, ac_on="1")
+
+    async def _run():
+        await ent.async_turn_off()
+
+    with pytest.raises(li.LiCommandError):
+        asyncio.run(_run())
+    assert ent._optimistic_on is None and ent._optimistic_temp is None
+    assert ent.hvac_mode == "cool" or ent.hvac_mode == "heat"  # 仍按 VSS 推断，不是 OFF

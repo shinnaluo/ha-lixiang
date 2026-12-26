@@ -363,6 +363,11 @@ class LiCarClimate(CoordinatorEntity, ClimateEntity):
             # 下发失败 → 回滚乐观状态, 避免 UI 显示假成功
             self._optimistic_on = None
             self._optimistic_mode = None
+            # ★ 2026-12-26：乐观温度也要清。async_set_temperature 是**先**写
+            #   乐观温度再下发（「空调当前关着」那条分支本来就只记录不外发），
+            #   这里不清就会出现「命令失败 + UI 仍显示新设定温度 150 秒」。
+            self._optimistic_temp = None
+            self._optimistic_until = 0.0
             # ★ 2026-10-12：补上「是哪个部件」（见 li_api.label_command_error）
             raise label_command_error(getattr(self, "_attr_name", None) or "空调控制", err) from err
         self.async_write_ha_state()

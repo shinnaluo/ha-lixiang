@@ -51,6 +51,29 @@ _LOGGER = logging.getLogger(LOGGER_NAME)
 
 _WIN_KEYS = ("flWindPosi", "frWindPosi", "rlWindPosi", "rrWindPosi")
 _WIN_STATE_KEYS = ("window_main", "window_copilot", "window_back_left", "window_back_right")
+#: 车端「满开」的物理值：App 的 remoteVehWdwControl 用 99 表示全开，
+#: VSS 的 window_* 原始值也停在 99 —— 所以 HA 侧的 100 必须自己换算。
+_WINDOW_FULL_OPEN = 99
+
+
+def ha_window_position(physical: float | None) -> int | None:
+    """车端物理开度（0…99，99=全开）→ HA position（0…100）。
+
+    ★ 2026-12-26（自检第 9 轮）：本类 docstring 一直写着
+      「HA position 100 = 物理全开」，但两处取值都把车端的 99 原样透出
+      （读侧 `int(round(physical))`、写侧 `min(100, physical_posi)`）——
+      ⇒ 车主把窗全开，HA 上永远显示「99%」，滑条停在差一格的位置，
+      再怎么拖也到不了 100（车端满开就是 99，拖到 100 还是发 99）。
+      现在统一在边界做换算：>=99 一律折成 100，其余按四舍五入。
+    """
+    if physical is None:
+        return None
+    pct = max(0.0, min(100.0, float(physical)))
+    if pct >= _WINDOW_FULL_OPEN:
+        return 100
+    return int(round(pct))
+
+
 _TRUNK_STATE_KEY = "door_trunk"
 # ★ 2026-09-27：前备箱状态（App 的 XHttpStateModel.setFrunkState）
 #   DoorLockStatus 编码与 DoorSwitchStatus 一致：0=上锁/关, 1=解锁/开
@@ -357,8 +380,8 @@ class LiCarWindowCover(CoordinatorEntity, CoverEntity):
 
     ★ 2026-09-24 位置语义改为标准 cover（便于滑条开部分窗）：
       HA position 0 = 物理全关
-      HA position N = 物理开约 N%（车端 0…99）
-      HA position 100 = 物理全开
+      HA position N = 物理开约 N%（车端 0…98）
+      HA position 100 = 物理全开（车端 99，换算见 ha_window_position()）
       open_cover → 开窗; close_cover → 关窗; set_position → 按开度
 
     外部调用可走 async_physical_*（与 UI 方向无关）。
@@ -389,7 +412,7 @@ class LiCarWindowCover(CoordinatorEntity, CoverEntity):
         self._optimistic_until: float = 0.0
 
     def _physical_open_pct(self) -> float | None:
-        """物理开度 0=全关 … ~99=全开；无信号返回 None。"""
+        """物理开度 0=全关 … 99=全开（车端原始刻度）；无信号返回 None。"""
         vss = (self.coordinator.data or {}).get("vss") or {}
         out: list[float] = []
         for key in _WIN_STATE_KEYS:
@@ -402,10 +425,12 @@ class LiCarWindowCover(CoordinatorEntity, CoverEntity):
 
     @property
     def physical_open_percent(self) -> int | None:
-        """物理开度（0关…100开），供诊断用。
+        """物理开度（0关…100开，HA 刻度），供诊断用。
 
         ★ 2026-09-24：改为复用 current_cover_position（含 TTL 乐观逻辑），
           避免两处逻辑不一致。
+        ★ 2026-12-26：随之带上 99→100 的换算 —— 全开时这里也是 100；
+          逐窗的原始值（可能仍是 99）见 `window_positions` 属性。
         """
         return self.current_cover_position
 
@@ -415,7 +440,7 @@ class LiCarWindowCover(CoordinatorEntity, CoverEntity):
         import time as _t
 
         p = self._physical_open_pct()
-        vss_pos = None if p is None else int(round(p))
+        vss_pos = ha_window_position(p)
 
         if self._optimistic_pos is not None:
             if _t.monotonic() < self._optimistic_until:
@@ -491,7 +516,7 @@ class LiCarWindowCover(CoordinatorEntity, CoverEntity):
             res = await self.hass.async_add_executor_job(
                 self._api.send_command, CMD_WDW, cmd_data)
             self._last_result = res
-            self._optimistic_pos = max(0, min(100, physical_posi))
+            self._optimistic_pos = ha_window_position(physical_posi)
             import time as _t2
             self._optimistic_until = _t2.monotonic() + OPTIMISTIC_TTL
             _LOGGER.info("车控 %s %s 已执行: %s", CMD_WDW, cmd_data, res)

@@ -67,7 +67,11 @@ class _Coord:
 
 
 class TestMirrorFoldState:
-    """★ on = 展开（unfolded）；裸值 1 = 收起。两者方向相反，勿混。"""
+    """★ on = 收起（folded）；裸值 1 = 收起。两者同向，开关名就是「后视镜折叠」。
+
+    ★ 2026-12-26 用户明确口径：「打开后视镜折叠」就是要后视镜收起
+      （此前一段时间读侧按 on=展开 写过，与写侧 on=收起 相反 → 点开就弹回，已统一）。
+    """
 
     def test_one_is_folded(self):
         s = _src()
@@ -77,23 +81,23 @@ class TestMirrorFoldState:
         assert 'any(_vals)' in blk or 'any(' in blk, "任一镜子收起即视为收起"
 
     def test_state_mapping_direction(self):
-        """★ on=展开 的判定必须是 `not any(收起)` —— 方向反了就是"打开=收起"。
+        """★ on=收起 的判定必须是 `any(收起)` —— 方向反了就是"打开=展开"。
 
         （这条是为了防【语义方向】回归：与后视镜加热不同，
-          裸值 1=收起，但开关 on 必须表示展开。）
+          裸值 1=收起，开关 on 也表示收起 —— 实体名即「后视镜折叠」。）
         """
         src = _src()
         i = src.index('elif self._control_type == "__RM_FOLD__":')
         blk = src[i:i + 1200]
         assert "== 1" in blk, "裸值判定仍应是 1 = 收起"
-        assert "not any(_vals)" in blk, (
-            "开关判定必须是 not any(收起) → on=展开；"
-            "若写成 any(_vals) 则 on=收起（方向反了）")
+        assert "any(_vals)" in blk, (
+            "开关判定必须是 any(收起) → on=收起（打开折叠=镜子收起）；"
+            "若写成 not any(_vals) 则 on=展开，与写侧相反、点开就弹回")
 
     def test_fold_switch_exists_with_right_semantics(self):
         s = _src()
         assert '("mirror_fold", "后视镜折叠"' in s, "缺少后视镜折叠开关"
-        assert '"on = 展开' in s, "诊断属性必须标注 on = 展开"
+        assert '"on = 收起' in s, "诊断属性必须标注 on = 收起（折叠）"
 
     def test_fold_cmd_data_from_apk(self):
         s = _src()
@@ -102,6 +106,7 @@ class TestMirrorFoldState:
         assert '"rmCtrl"' in blk
         assert '"FOLD"' in blk
         # on(收起) → App 的 ctrlValue 是 OFF（照抄 App 原值，不自创语义）
+        # ★ 2026-12-26 用户明确：「打开后视镜折叠」就是要镜子收起 —— on = 收起
         assert '"ctrlValue": "OFF" if level != 0 else "ON"' in blk
 
 

@@ -67,6 +67,11 @@ OFFICIAL_X_SERIES: dict[tuple[str, str], dict] = {
         "flWindPosi": "0", "frWindPosi": "0",
         "rlWindPosi": "0", "rrWindPosi": "0",
     },
+    # ⚠️ 折叠/展开这两行的 ctrlValue 与 `switch.__RM_FOLD__` 实际下发方向**相反**：
+    #   本快照抄自官方表（折叠 = ON），而 APK 的 XVehicleJobHelper
+    #   `remoteVehCloseRearMirro` = ctrlValue "OFF"（收起）、`remoteVehOpenRearMirro`
+    #   = "ON"（展开）；集成按 APK helper 走（on = 收起 → 发 "OFF"）。
+    #   这两行目前没有断言在用（仅 provenance），需真车点一次才能定案，勿据此改代码。
     ("rmCtrl", "折叠"): {"ctrlType": "FOLD", "ctrlValue": "ON"},
     ("rmCtrl", "展开"): {"ctrlType": "FOLD", "ctrlValue": "OFF"},
     ("rmCtrl", "加热开"): {"ctrlType": "HEAT", "ctrlValue": "ON"},

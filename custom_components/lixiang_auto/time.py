@@ -167,6 +167,65 @@ class LiCarTime(CoordinatorEntity, TimeEntity):
 
     # ---------- 设置 ----------
 
+    # ---------- 设置 ----------
+
+    def _uses_rvc(self) -> bool:
+        """本车是否走 M 系（理想ONE）的 send-command 通道.
+
+        ★ 2026-12-26（自检第 10 轮）：M 系的车控 cmdKey 是另一套
+          （``_M01_CMDKEY_MAP`` 把 ``remote_charge_control`` 映射成
+          ``remote_charging_start`` 这个「开始充电」独立键），拿 X 系那套
+          ``reserveStartTime/NewReserveFinishTime`` 报文去发，会被 M 系的
+          「需要 cmdData 的键」白名单过滤掉 → **整段丢掉时间字段** —— 结果
+          就是改个时间把车点着了。所以 M 系必须先分流到专属预约端点。
+        """
+        fn = getattr(self._api, "_use_send_command_channel", None)
+        if fn is None:
+            return False
+        try:
+            return bool(fn())
+        except Exception:  # noqa: BLE001
+            return False
+
+    def _charge_window(self) -> tuple[str, str, str, str]:
+        """读当前充电区间（开始/结束/模式/开关），任何一项缺失就拒绝下发.
+
+        ★ 2026-12-26（自检第 10 轮）：原实现是
+          ``start = self._vss_raw(...) or "23:00"`` 之类 —— 车况还没刷新到
+          预约设置时，用户「只改开始时间」，整段报文却带着
+          ``OrderChargingMode="2"（低价充电）`` + ``OrderChargingSwitch="1"（开启）``
+          + ``isContinue="0"`` 一起写进服务端，用户的充电模式与连续性被顺手改掉。
+          现在缺哪项就报哪项、不发送（``submitted=False``），与第 4/5 轮同一纪律。
+        """
+        missing = []
+        start = self._vss_raw("scheduled_charge_start")
+        end = self._vss_raw("scheduled_charge_end")
+        mode = self._vss_raw("charge_order_mode")
+        switch = self._vss_raw("scheduled_charge_switch")
+        for label, val in (("开始时间", start), ("结束时间", end),
+                           ("充电模式", mode), ("预约开关", switch)):
+            if val is None:
+                missing.append(label)
+        if missing:
+            from .li_api import LiCommandError
+
+            raise LiCommandError(
+                "未取到当前的充电设置（缺 %s）—— 车况还没刷新到预约充电，"
+                "本次改时间已取消，避免把充电模式/预约开关一起写错；"
+                "请等车况刷新后重试" % "、".join(missing),
+                submitted=False,
+            )
+        return (str(start).strip('"'), str(end).strip('"'),
+                str(mode).strip('"'), str(switch).strip('"'))
+
+    def _record_success(self, res: dict, value: dt_time) -> None:
+        """记下结果 + 起乐观更新（两条通道共用）."""
+        import time as _t
+
+        self._last_result = res
+        self._optimistic = value
+        self._optimistic_until = _t.monotonic() + OPTIMISTIC_TTL
+
     @require_control
     async def async_set_value(self, value: dt_time) -> None:
         """设置时间（连同当前模式一起下发，因为 App 是把它们打包发的）."""
@@ -178,11 +237,32 @@ class LiCarTime(CoordinatorEntity, TimeEntity):
             await apply_setting(self, self._state_key, hhmm)
             return
 
-        # 读当前：开始时间、结束时间、模式
-        start = self._vss_raw("scheduled_charge_start") or "23:00"
-        end = self._vss_raw("scheduled_charge_end") or "08:00"
-        mode = self._vss_raw("charge_order_mode") or "2"
-        switch = self._vss_raw("scheduled_charge_switch") or "1"
+        # ★ M 系（理想ONE）：走专属 appointment 同步端点。
+        #   不能落到下面的 cmd/send —— 会被 cmdKey 映射折叠成「开始充电」。
+        if self._uses_rvc():
+            _kw = ({"start": hhmm} if self._cmd_field == "reserveStartTime"
+                   else {"end": hhmm})
+            try:
+                res = await self.hass.async_add_executor_job(
+                    lambda: self._api.set_charge_appointment_window(**_kw))
+            except Exception as err:  # noqa: BLE001
+                _LOGGER.error("充电时间设置失败（M 系预约端点）: %s", err)
+                from .li_api import label_command_error as _label
+
+                raise _label(getattr(self, "_attr_name", None) or "充电时间", err) from err
+            self._record_success(res, value)
+            _LOGGER.info("充电时间设置 %s=%s（M 系预约端点）", self._cmd_field, hhmm)
+            self.async_write_ha_state()
+            await self.coordinator.async_request_refresh()
+            return
+
+        # ★ 通道校验必须**先于**取值校验：X 系未启用 LiMesh 时这条命令静态
+        #   已知不支持，先报「不支持」，不要被「配置不完整」抢掉（第 5 轮的教训）。
+        from .li_api import ensure_job_channel_supported
+
+        ensure_job_channel_supported(CMD_CHARGE)
+
+        start, end, mode, switch = self._charge_window()
 
         # 用用户设置的值覆盖对应字段
         if self._cmd_field == "reserveStartTime":
@@ -193,20 +273,18 @@ class LiCarTime(CoordinatorEntity, TimeEntity):
         cmd_data = {
             "statusControlRequest": 255,
             "controlType": "3",
-            "OrderChargingSwitch": "1" if str(switch) in ("1", "True", "true") else "0",
-            "OrderChargingMode": str(mode),
-            "reserveStartTime": str(start).strip('"'),
-            "NewReserveFinishTime": str(end).strip('"'),
-            "isContinue": "0",
+            "OrderChargingSwitch": "1" if switch in ("1", "True", "true") else "0",
+            "OrderChargingMode": mode,
+            "reserveStartTime": start,
+            "NewReserveFinishTime": end,
+            # ★ isContinue 不在这里凭空填 0：VSS 无可读的「连续充电」来源，
+            #   与其猜，不如不带（带了 0 就是替车主改成「不连续」）。
         }
 
         try:
             res = await self.hass.async_add_executor_job(
                 self._api.send_command, CMD_CHARGE, cmd_data)
-            self._last_result = res
-            import time as _t
-            self._optimistic = value
-            self._optimistic_until = _t.monotonic() + OPTIMISTIC_TTL
+            self._record_success(res, value)
             _LOGGER.info("充电时间设置 %s=%s（完整报文 %s）",
                          self._cmd_field, hhmm, cmd_data)
         except Exception as err:  # noqa: BLE001
