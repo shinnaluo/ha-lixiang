@@ -37,6 +37,11 @@ import json
 
 from typing import Any
 
+try:                                  # 集成内：包内相对导入
+    from .flag_values import normalize_code
+except (ImportError, KeyError):       # 单文件直跑 / 裸 exec（无包上下文）
+    from flag_values import normalize_code
+
 #: App 里 M 系的判定值（LXVehicleManagerFactory.delegateMap 的键）
 M_SERIES_PLATFORM = "1"
 
@@ -94,10 +99,16 @@ def is_m_series(ability: Any) -> bool:
     ★ 判据直接对齐 App：`platform == '1'`（M01A / M01B）。
       能力表里有 `platform` 与 `unityModel`，两者应一致；能力表缺失时
       退回 `unityModel` 以 `M0` 开头（M01A / M01B），避免误判 X 系。
+
+    ★ 2026-12-26（自检第 46 轮）：这里也自己做一次 `normalize_code`
+      （`VehicleAbility.platform` 已归一，但本函数对鸭子类型的 ability 替身/
+      VSS 兜底对象同样生效，那些对象的 `platform` 可能是 `_cfg` 里的原始
+      `1.0` / `"1.0"`）。不做归一的话，同一个「M 系」判据会在
+      ability 与替身之间给出两个答案。
     """
     if ability is None:
         return False
-    plat = str(getattr(ability, "platform", "") or "").strip()
+    plat = normalize_code(getattr(ability, "platform", ""))
     if plat == M_SERIES_PLATFORM:
         return True
     unity = str(getattr(ability, "unity_model", "") or "").strip().upper()
@@ -152,6 +163,18 @@ def _int01(val: Any) -> int | None:
         return 1 if int(float(s)) else 0
     except (TypeError, ValueError):
         return None
+
+
+def _locked(val: Any) -> int | None:
+    """门锁字段 `isLock` → 我方 lock_main / lock_* 语义（0 = 已落锁）。
+
+    ★ App 侧 `doorSwitchStatus.<门>.isLock` 是「是否落锁」：实测休眠车
+      （必然落锁）报 `"1"` ⇒ **isLock=1 = 已落锁**。而我方 `Semantics.LOCKED`
+      约定 0 = 已落锁（`lock.py` 的 `int(v) == 0 → locked`），两者方向相反，
+      所以必须在这里**统一取反**，不能某个门反、某个门不反。
+    """
+    raw = _int01(val)
+    return None if raw is None else 1 - raw
 
 
 def _window_pct(val: Any) -> float | int | None:
@@ -540,8 +563,12 @@ def map_realtime_state(res: Any) -> dict[str, dict]:
     #   实测：doorSwitchStatus.<门> = {"isOpen": 0, "isLock": 1, …}
     #   （此前只映射了主驾门锁）
     _door2 = _dig(res, "doorSwitchStatus")
-    put("lock_copilot", _int01(_dig(_door2, "copilotDoor").get("isLock")))
-    put("lock_back_left", _int01(_dig(_door2, "backLeftDoor").get("isLock")))
-    put("lock_back_right", _int01(_dig(_door2, "backRightDoor").get("isLock")))
+    #   ★ 2026-12-26（自检第 21 轮）：后三门的锁状态此前**没有取反**
+    #     （`_int01(isLock)` 直接写入），而 `Semantics.LOCKED` 约定 0 = 已落锁
+    #     ⇒ 副驾/左后/右后门锁在 M 系上显示与实际相反：车已落锁却报「开」。
+    #     现统一走 `_locked()`，与上面 lock_main 同源。
+    put("lock_copilot", _locked(_dig(_door2, "copilotDoor").get("isLock")))
+    put("lock_back_left", _locked(_dig(_door2, "backLeftDoor").get("isLock")))
+    put("lock_back_right", _locked(_dig(_door2, "backRightDoor").get("isLock")))
 
     return out

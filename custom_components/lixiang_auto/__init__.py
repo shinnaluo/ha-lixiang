@@ -52,6 +52,8 @@ from .const import (
 )
 from .coordinator import LiCarCoordinator
 from .diag_redact import safe_filename_token
+#: HTTP 响应顶层 `code` 的成功判定（唯一实现，见 li_api.response_code_ok）
+from .li_api import response_code_ok
 from .service_schemas import SERVICE_SCHEMAS
 from .signer import LiCarSigner
 
@@ -270,8 +272,12 @@ async def _async_register_frontend(hass: HomeAssistant) -> None:
                 #      `/lixiang_car/...` 会 404 **直到下次 HA 重启**（时有时无的根因之一）。
                 #      改为先建目录、**无条件注册**。
                 #   ② `cache_headers=True` → 静态图按 URL（含车型+色码）长缓存，命中后秒出。
+                def _mk_car_dir(_d=_car_dir) -> None:
+                    """建缓存目录（executor 里跑 —— 第 63 轮：不许在循环里做磁盘 IO）."""
+                    _d.mkdir(parents=True, exist_ok=True)
+
                 try:
-                    _car_dir.mkdir(parents=True, exist_ok=True)
+                    await hass.async_add_executor_job(_mk_car_dir)
                 except Exception:  # noqa: BLE001
                     pass
                 await hass.http.async_register_static_paths([
@@ -356,8 +362,13 @@ class LiXiangAssetVersionView(HomeAssistantView):
     requires_auth = False
 
     async def get(self, request: web.Request) -> web.Response:
+        # ★ 2026-12-27（自检第 63 轮）：版本号来自 manifest 读盘 —— 不能在
+        #   事件循环里做。结果本身有缓存（`_VERSION_CACHE`），但**首次**请求
+        #   仍会 open() 一次；统一扔进 executor，视图层不再出现同步文件 IO。
+        hass: HomeAssistant = request.app["hass"]
+        version = await hass.async_add_executor_job(_integration_version)
         return web.Response(
-            text=f'window.__LX_ASSET_V__="{_integration_version()}";\n',
+            text=f'window.__LX_ASSET_V__="{version}";\n',
             content_type="application/javascript")
 
 
@@ -901,6 +912,83 @@ _ALL_SERVICES: tuple[str, ...] = (
 )
 
 
+def _wakeup_failure_message(results: list[dict]) -> str | None:
+    """把「唤醒」服务的结果汇总成一句可读错误；没有失败就返回 None。
+
+    ★ 2026-12-26（自检第 28 轮）：抽成纯函数，便于单测。
+
+    `results` 只收 `vin` 过滤后**真正匹配**的条目：
+      · 空列表 → 没有任何条目匹配（vin 写错 / 条目未加载）
+      · 任一条目失败 → 返回可读原因（多车时点名 VIN）
+    原实现失败只在日志里记一句、没有凭据的条目直接 `continue`，
+    服务调用照样「成功」返回 —— 自动化与开发者工具都看不出车没被唤醒。
+    """
+    if not results:
+        return "没有可唤醒的车辆条目：请检查 vin 参数，或集成条目是否已加载"
+    failed = [r for r in results if "error" in r]
+    if not failed:
+        return None
+    first = failed[0]
+    tail = ""
+    if len(failed) > 1 or len(results) > 1:
+        tail = "（失败 %d/%d 个条目：%s）" % (
+            len(failed),
+            len(results),
+            "、".join(str(r.get("vin") or "?") for r in failed),
+        )
+    return "唤醒失败：%s%s" % (first.get("error") or "未知错误", tail)
+
+
+def _service_json_arg(data, key: str) -> object:
+    """服务入参里「可能是 JSON 字符串」的字段 → 解析后的对象（缺省返回 None）。
+
+    ★ 2026-12-26（自检第 30 轮）：`create_task` / `update_task` 的
+      `conditions` / `actions` 在 UI 的 object selector 里可能给 JSON 字符串，
+      原来直接 `json.loads(conditions)` —— 车主少写一个括号，冒上来的是裸
+      `JSONDecodeError`（"Expecting value: line 1 column 1 (char 0)"）：
+      既不说是哪个参数错，也看不出该填什么。`update_task` 甚至完全没包 try。
+      现在统一包成 HomeAssistantError 并点名参数（文案里带「应为数组」）。
+    """
+    if key not in data:
+        return None
+    raw = data[key]
+    if not isinstance(raw, str):
+        return raw
+    if not raw.strip():
+        return None      # 空串等同于「不填」（原来 `or []` 的语义）
+    try:
+        return json.loads(raw)
+    except ValueError as err:
+        raise HomeAssistantError(
+            f"{key} 不是合法 JSON: {err}（应为数组/对象，或直接填 YAML 列表）"
+        ) from err
+
+
+def _service_int_arg(data, key: str, default: int, *,
+                     minimum: int | None = None,
+                     maximum: int | None = None) -> int:
+    """服务入参里的整数字段 → int（缺省/空值取 default，脏值报可读错误）。
+
+    ★ 2026-12-26（自检第 30 轮）：`get_sentinel_videos` 的
+      `limit = int(data.get("limit") or 20)` 遇到 "abc" 抛裸 ValueError，
+      负数/超大值则原样发给服务端。这里统一校验并给出范围文案。
+    """
+    raw = data.get(key)
+    if raw is None or raw == "":
+        value = default
+    else:
+        try:
+            value = int(raw)
+        except (TypeError, ValueError) as err:
+            raise HomeAssistantError(f"{key} 需为整数（当前: {raw!r}）") from err
+    low, high = minimum, maximum
+    if low is not None and value < low:
+        raise HomeAssistantError(f"{key} 需 ≥ {low}（当前: {value}）")
+    if high is not None and value > high:
+        raise HomeAssistantError(f"{key} 需 ≤ {high}（当前: {value}）")
+    return value
+
+
 def _async_register_services(hass: HomeAssistant) -> None:
     """注册集成服务（幂等，只在首次调用时注册）。"""
     # ★ 2026-12-21：LiMesh 授权探针（只读检查，不发车控；内部自带幂等）
@@ -929,25 +1017,45 @@ def _async_register_services(hass: HomeAssistant) -> None:
         _LOGGER.debug("已触发手动刷新 vin=%s", target_vin)
 
     async def _handle_wakeup(call) -> None:
-        """唤醒车辆。"""
+        """唤醒车辆。
+
+        ★ 2026-12-26（自检第 28 轮）：原实现「失败的只在日志里记一句」、
+          「没有 li_api 的条目直接 continue」—— 服务调用一律正常返回，
+          自动化拿不到任何失败信号（车主看到的只是「点了没反应」）。
+          现在把每个匹配条目的结果收齐，有空/失败就抛可读原因。
+        """
         target_vin = (call.data or {}).get("vin")
+        results: list[dict] = []
         for eid, d in (hass.data.get(DOMAIN) or {}).items():
             if not isinstance(d, dict):
                 continue
-            api = d.get("li_api")
-            coord = d.get("coordinator")
             entry = hass.config_entries.async_get_entry(eid)
-            if api is None or entry is None:
+            if entry is None:
                 continue
-            if target_vin and (entry.data.get(CONF_VIN) or "") != target_vin:
+            vin = entry.data.get(CONF_VIN) or eid
+            if target_vin and vin != target_vin:
                 continue
+            api = d.get("li_api")
+            if api is None:
+                _LOGGER.warning(
+                    "唤醒失败 (%s)：该条目没有 API 客户端（无密码登录？）", vin)
+                results.append(
+                    {"vin": vin, "error": "该条目没有 API 客户端（无密码登录？）"})
+                continue
+            coord = d.get("coordinator")
             try:
                 await hass.async_add_executor_job(api.wakeup)
-                _LOGGER.info("已发送唤醒命令")
+                _LOGGER.info("已发送唤醒命令 (%s)", vin)
+                results.append({"vin": vin, "status": "woken"})
                 if coord is not None:
                     await coord.async_request_refresh()
             except Exception as err:  # noqa: BLE001
-                _LOGGER.error("唤醒失败: %s", err)
+                _LOGGER.error("唤醒失败 (%s): %s", vin, err)
+                results.append(
+                    {"vin": vin, "error": str(err)[:300] or type(err).__name__})
+        msg = _wakeup_failure_message(results)
+        if msg:
+            raise HomeAssistantError(msg)
 
     async def _handle_probe_send_command(call) -> dict:
         """★ 2026-10-19：探测 M 系（理想ONE）车控通道 —— **不会动到车**。
@@ -1094,9 +1202,18 @@ def _async_register_services(hass: HomeAssistant) -> None:
                 out = _Path(hass.config.config_dir) / (
                     f"lixiang_ability_{ab.model_id or 'unknown'}.json")
                 _safe = redact_ability(dump)   # ★ 同 dump_realtime_state：写盘前脱敏
-                out.write_text(
-                    _json.dumps(_safe, ensure_ascii=False, indent=2),
-                    encoding="utf-8")
+
+                # ★ 2026-12-26（自检第 29 轮）：写盘必须走 executor ——
+                #   dump 里含完整能力表 + features + capability_view 逐项 +
+                #   整车配置，序列化与落盘都在事件循环里同步做会卡住 HA
+                #   （HA 还会记 "Detected blocking call to open inside the event loop"）。
+                #   兄弟服务 dump_realtime_state 早已如此，这里补齐口径。
+                def _write() -> None:
+                    out.write_text(
+                        _json.dumps(_safe, ensure_ascii=False, indent=2),
+                        encoding="utf-8")
+
+                await hass.async_add_executor_job(_write)
                 _LOGGER.info(
                     "能力表已导出: %s（%s，%s）| 三排=%s 二排中=%s 冰箱=%s",
                     out, ab.desc, ab.seat_layout(),
@@ -1171,7 +1288,7 @@ def _async_register_services(hass: HomeAssistant) -> None:
                     r = await hass.async_add_executor_job(api.get_travel_months)
                     kind = "各月汇总"
                 code = r.get("code")
-                ok = code is None or code == 0
+                ok = response_code_ok(code)
                 payload = r.get("data") if ok else r
                 result[entry.data.get(CONF_VIN) or eid] = {"kind": kind, "data": payload}
                 if ok:
@@ -1266,7 +1383,7 @@ def _async_register_services(hass: HomeAssistant) -> None:
                             api.get_charge_monthly_stats, ct)
                         kind = f"按月统计(type={ct})"
                 code = r.get("code")
-                ok = code is None or code == 0
+                ok = response_code_ok(code)
                 payload = r.get("data") if ok else r
                 result[entry.data.get(CONF_VIN) or eid] = {"kind": kind, "data": payload}
                 if ok:
@@ -1308,20 +1425,32 @@ def _async_register_services(hass: HomeAssistant) -> None:
                 continue
             if target_vin and vin != target_vin:
                 continue
-            raw = await hass.async_add_executor_job(api.get_svm_photo_urls, keys)
-            code = raw.get("code")
-            if code not in (None, 0):
-                result[vin] = {"error": f"code={code} {raw.get('message') or raw.get('msg') or ''}".strip()}
-                continue
-            data_obj = raw.get("data")
-            urls = {}
-            if isinstance(data_obj, dict):
-                urls = data_obj.get("urls") or data_obj
-            elif isinstance(data_obj, list):
-                for item in data_obj:
-                    if isinstance(item, dict) and item.get("url"):
-                        urls[item.get("fileKey") or item.get("key") or ""] = item["url"]
-            result[vin] = {"urls": urls}
+            # ★ 2026-12-26（自检第 33 轮）：单车异常不得连坐。兄弟服务
+            #   get_travel / get_charge / get_svm_photo 都有 per-条目 try，
+            #   这里原先裸 await：多车时一辆车抛错就把整个服务调用打成异常，
+            #   其它车已换到的 URL 一并丢失，调用方还只拿到裸 traceback。
+            try:
+                raw = await hass.async_add_executor_job(
+                    api.get_svm_photo_urls, keys)
+                if not isinstance(raw, dict):
+                    raise TypeError(f"返回非对象: {type(raw).__name__}")
+                code = raw.get("code")
+                if not response_code_ok(code):
+                    result[vin] = {"error": f"code={code} {raw.get('message') or raw.get('msg') or ''}".strip()}
+                    continue
+                data_obj = raw.get("data")
+                urls = {}
+                if isinstance(data_obj, dict):
+                    urls = data_obj.get("urls") or data_obj
+                elif isinstance(data_obj, list):
+                    for item in data_obj:
+                        if isinstance(item, dict) and item.get("url"):
+                            urls[item.get("fileKey") or item.get("key") or ""] = item["url"]
+                result[vin] = {"urls": urls}
+            except Exception as err:  # noqa: BLE001
+                _LOGGER.error("文件 URL 换取异常: %s", err)
+                result[vin] = {"error": f"{type(err).__name__}: {err}"[:200]}
+
         if not result:
             result["error"] = "无可用条目（未登录或 vin 不匹配）"
         return result
@@ -1341,7 +1470,7 @@ def _async_register_services(hass: HomeAssistant) -> None:
         """
         data = call.data or {}
         target_vin = data.get("vin")
-        limit = int(data.get("limit") or 20)
+        limit = _service_int_arg(data, "limit", 20, minimum=1, maximum=100)
         result: dict = {}
         for eid, d in (hass.data.get(DOMAIN) or {}).items():
             api = (d or {}).get("li_api")
@@ -1350,8 +1479,15 @@ def _async_register_services(hass: HomeAssistant) -> None:
                 continue
             if target_vin and vin != target_vin:
                 continue
-            result[vin] = await hass.async_add_executor_job(
-                api.sentinel_videos, limit)
+            # ★ 2026-12-26（自检第 33 轮）：同上，per-条目隔离。
+            #   原先裸 `result[vin] = await executor(api.sentinel_videos, limit)`
+            #   —— 多车时一辆车超时/报错就把整个服务打成异常，别的车的结果全丢。
+            try:
+                result[vin] = await hass.async_add_executor_job(
+                    api.sentinel_videos, limit)
+            except Exception as err:  # noqa: BLE001
+                _LOGGER.error("哨兵视频查询异常: %s", err)
+                result[vin] = {"error": f"{type(err).__name__}: {err}"[:200]}
         if not result:
             result["error"] = "无可用条目（未登录或 vin 不匹配）"
         return result
@@ -1478,7 +1614,7 @@ def _async_register_services(hass: HomeAssistant) -> None:
                             if any(f"picIn{a}.jpg" in k for a in want_angles)] or keys
                 r = await hass.async_add_executor_job(api.get_svm_photo_urls, keys)
                 code = r.get("code")
-                ok = code is None or code == 0
+                ok = response_code_ok(code)
                 urls = {}
                 if ok and isinstance(r.get("data"), dict):
                     urls = r["data"].get("urls") or r["data"]
@@ -1514,13 +1650,11 @@ def _async_register_services(hass: HomeAssistant) -> None:
         from .li_api import build_task_payload
 
         data = call.data or {}
-        conditions = data.get("conditions") or []
-        actions = data.get("actions")
-        # object selector 在 UI 里可能给 JSON 字符串
-        if isinstance(conditions, str):
-            conditions = json.loads(conditions)
-        if isinstance(actions, str):
-            actions = json.loads(actions)
+        # ★ 自检第 30 轮：JSON 字符串入参统一走 _service_json_arg（脏值报可读错误并点名参数）
+        conditions = _service_json_arg(data, "conditions")
+        actions = _service_json_arg(data, "actions")
+        if conditions is None:
+            conditions = []
         try:
             payload = build_task_payload(
                 str(data.get("name") or ""),
@@ -1638,12 +1772,14 @@ def _async_register_services(hass: HomeAssistant) -> None:
             raise HomeAssistantError(
                 "update_task 需要 config_id"
                 "（从任务大师传感器属性或 lixiang_auto.get_tasks 获取）")
-        conditions = data.get("conditions")
-        actions = data.get("actions")
-        if isinstance(conditions, str):
-            conditions = json.loads(conditions)
-        if isinstance(actions, str):
-            actions = json.loads(actions)
+        # ★ 自检第 30 轮：JSON 字符串入参统一走 _service_json_arg；非空还必须是数组
+        conditions = _service_json_arg(data, "conditions")
+        actions = _service_json_arg(data, "actions")
+        for _k, _v in (("conditions", conditions), ("actions", actions)):
+            if _v is not None and not isinstance(_v, (list, tuple)):
+                raise HomeAssistantError(
+                    f"{_k} 应为数组（当前是 {type(_v).__name__}）"
+                    "（从传感器属性复制时注意外层不要多包一层引号）")
         target_vin = data.get("vin")
         result: dict = {}
         errors = 0
@@ -1739,8 +1875,12 @@ def _async_register_services(hass: HomeAssistant) -> None:
     hass.services.async_register(DOMAIN, SERVICE_DUMP_ABILITY, _handle_dump_ability,
                                  schema=_S.get(SERVICE_DUMP_ABILITY))
 
+    # ★ 2026-12-27（自检第 57 轮）：这个 handler 返回诊断结论 dict，却没有声明
+    #   支持返回 —— HA 会把返回值直接丢掉，脚本里 `return_response: true` 还会
+    #   报「服务不支持返回数据」。探针的全部价值就是这个 dict，补 OPTIONAL。
     hass.services.async_register(DOMAIN, SERVICE_PROBE_SEND_CMD,
                                  _handle_probe_send_command,
+                                 supports_response=SupportsResponse.OPTIONAL,
                                  schema=_S.get(SERVICE_PROBE_SEND_CMD))
     hass.services.async_register(DOMAIN, SERVICE_DUMP_REALTIME_STATE,
                                   _handle_dump_realtime_state,

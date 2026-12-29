@@ -22,11 +22,20 @@ App 的通知来自服务器的 MMS 服务（阿里云推送下发）：
 1. 提供 notify 实体（`notify.li_auto_l6_*`）用于手动发测试通知
 2. 周期性拉取服务器通知，把【新的车辆通知（预警）】以 HA 事件形式抛出:
        event_type = "lixiang_auto_notification"
-       data = {title, summary, category, tag, sendOn, requestId}
+       data = {title, summary, category, tag, sendOn, requestId,
+               messageId, status, action, sendBy,
+               vin,              # ★ 本集成配置的车辆 VIN（真 VIN，可用于多车过滤）
+               business_info}    # 服务端原始 businessInfo（业务参数，不是 VIN）
    用户可据此写 automation。
 3. 记录已见 requestId，避免重复触发。
 4. ★ 默认只推 category='vehicle'（真正的车辆预警）,
       过滤掉 category='notice'（含大量广告/营销推送）。
+
+   ★ 2026-12-26（自检第 27 轮）：原来 payload 的 `vin` 塞的是
+     `m.get("businessInfo")` —— 字段名与内容对不上（businessInfo 是服务端的
+     业务参数，可能是 JSON/dict），用户按 `trigger.event.data.vin == '自己的VIN'`
+     写多车自动化永远不成立；而集成明明有权威的 `config_entry.data[VIN]`。
+     现在 `vin` 用配置的 VIN，businessInfo 单独以 `business_info` 透出。
 
    实测 category 分布（50 条样本）:
        vehicle: 25 条  → "充电完成" / "电量不足告警" 等 ✅ 预警
@@ -61,8 +70,7 @@ from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.event import async_track_time_interval
 
 from .const import CONF_VIN, DOMAIN, LOGGER_NAME
-from .const import CONF_ENABLE_NOTIFY_POLL, DEFAULT_ENABLE_NOTIFY_POLL
-from .entity_helper import route_id_of_vin
+from .entity_helper import notify_poll_enabled, route_id_of_vin
 from .device import build_device_info
 
 _LOGGER = logging.getLogger(LOGGER_NAME)
@@ -116,11 +124,12 @@ async def async_setup_entry(
     #   ★ 2026-12-08：可在选项里关掉（enable_notify_poll）—— 这是全集成里
     #     最密的一条独立定时器（在线 60s 一次），不用告警联动的用户关掉即可
     #     彻底省掉这批请求。关掉后连定时器都不创建，不是"空转"。
-    _poll_on = bool(config_entry.options.get(
-        CONF_ENABLE_NOTIFY_POLL, DEFAULT_ENABLE_NOTIFY_POLL))
+    # ★ 第 35 轮：原来 `bool(config_entry.options.get(CONF_ENABLE_NOTIFY_POLL, ...))`，
+    #   「非空即真」—— 选项存字符串 "false"/"0" 时定时器照样起、仍按 60s 请求。
+    _poll_on = notify_poll_enabled(config_entry)
     if _poll_on:
         session = _NotifyPoller(hass, li_api, config_entry.entry_id,
-                                coordinator=coordinator)
+                                coordinator=coordinator, vin=vin)
         data["notify_poller"] = session
         session.start()
         _LOGGER.info("通知轮询已启动（间隔 %s）", POLL_INTERVAL)
@@ -163,12 +172,24 @@ class _NotifyPoller:
     """轮询服务器通知，抛 HA 事件。"""
 
     def __init__(self, hass: HomeAssistant, li_api, entry_id: str,
-                 coordinator=None) -> None:
+                 coordinator=None, vin: str = "") -> None:
         self._hass = hass
         self._api = li_api
         self._entry_id = entry_id
         self._coordinator = coordinator
-        self._seen: set[str] = set()
+        # ★ 2026-12-26（自检第 27 轮）：事件 payload 的 `vin` 用配置里的真 VIN
+        #   （原先塞的是服务端 businessInfo，见模块 docstring）
+        self._vin = vin or ""
+        # ★ 2026-12-26（自检第 25 轮）：去重表原来用 set，裁剪时靠
+        #   `list(_seen)[-MAX_SEEN:]` 取「最后 500 个」—— set 无序，
+        #   `list(set)` 的顺序由字符串 hash 决定、与插入顺序无关，
+        #   于是裁剪会【随机丢一个 id】。被丢掉的那个若还在服务端当前
+        #   分页窗口内（接口只返回最新 20 条），下一轮就会被当「新通知」
+        #   再触发一次事件；重新加回来又超上限 → 再随机丢 → 有可能
+        #   每轮都重复推同一条（自动驾驶里的告警会被反复推送）。
+        #   改用 dict（Python 3.7+ 保证插入顺序）当「有序集合」，
+        #   裁剪时从最旧的一端挤出去，最近看到的 id 永远留着。
+        self._seen: dict[str, None] = {}
         self._first_run = True
         self._unsub = None
         # ★ 2026-12-08：上次真正发起请求的时间（monotonic）——离线降频用
@@ -194,6 +215,29 @@ class _NotifyPoller:
             self._unsub()
             self._unsub = None
             _LOGGER.debug("通知轮询已停止")
+
+    # ---------- 去重表 ----------
+    def _remember(self, rid: str) -> None:
+        """记录一条已见 requestId（dict 保插入顺序，越靠前越旧）。"""
+        self._seen[rid] = None
+
+    def _trim_seen(self, keep: tuple[str, ...] = ()) -> None:
+        """超上限时按【从旧到新】挤出，绝不丢弃本批刚看到的 id。
+
+        `keep` 是本轮刚添加的 id（它们一定在末尾，正常不会被挤到；
+        显式再挡一道，防 MAX_SEEN 被调到比单批还小的情况）。
+        """
+        excess = len(self._seen) - MAX_SEEN
+        if excess <= 0:
+            return
+        keep_set = set(keep)
+        for rid in list(self._seen.keys()):
+            if excess <= 0:
+                break
+            if rid in keep_set:
+                continue
+            self._seen.pop(rid, None)
+            excess -= 1
 
     async def _async_poll(self, _now) -> None:
         
@@ -238,16 +282,17 @@ class _NotifyPoller:
 
         _LOGGER.debug("拉到 %d 条通知", len(msgs))
         new_items = []
+        batch_ids: list[str] = []
         for m in msgs:
             rid = m.get("requestId") or m.get("messageId")
             if not rid or rid in self._seen:
                 continue
-            self._seen.add(rid)
+            self._remember(rid)
+            batch_ids.append(rid)
             new_items.append(m)
 
-        # 裁剪 seen
-        if len(self._seen) > MAX_SEEN:
-            self._seen = set(list(self._seen)[-MAX_SEEN:])
+        # 裁剪 seen：只从最旧的一端挤（本批 id 受保护）
+        self._trim_seen(tuple(batch_ids))
 
         if self._first_run:
             self._first_run = False
@@ -270,7 +315,11 @@ class _NotifyPoller:
                 "sendOn": m.get("sendOn"),
                 "action": m.get("action"),
                 "sendBy": m.get("sendBy"),
-                "vin": m.get("businessInfo") or None,
+                # ★ 2026-12-26（自检第 27 轮）：真 VIN 来自配置，businessInfo
+                #   单独透出 —— 原来的 `"vin": m.get("businessInfo")` 让多车
+                #   自动化按 VIN 过滤永远匹配不上。
+                "vin": self._vin or None,
+                "business_info": m.get("businessInfo") or None,
             }
             self._hass.bus.async_fire(EVENT_NOTIFICATION, payload)
             _LOGGER.info(

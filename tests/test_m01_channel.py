@@ -619,7 +619,9 @@ class TestM01CmdDataRule:
     def test_cmddata_keys_declared(self):
         src = (PKG / "li_api.py").read_text(encoding="utf-8")
         assert "_M01_CMDDATA_KEYS" in src, "缺 M 系 cmdData 白名单"
-        i = src.find("_M01_CMDDATA_KEYS")
+        # ★ 锚定「声明行」而不是裸名：源码注释里提到该名字时
+        #   裸 find 会把切片起点挪到注释处，守卫就失效了（自检第 23 轮）。
+        i = src.find("_M01_CMDDATA_KEYS: tuple")
         j = src.find(")", i)
         blob = src[i:j]
         assert "remote_ac_ctrl_new" in blob, "空调必须允许 cmdData"
@@ -643,7 +645,7 @@ class TestM01CmdDataRule:
     def test_all_official_cmdkeys_declared(self):
         """13 个官方 cmdKey 应完整声明（便于核对，防漏）。"""
         src = (PKG / "li_api.py").read_text(encoding="utf-8")
-        i = src.find("_M01_CMDKEYS")
+        i = src.find("_M01_CMDKEYS: tuple")
         assert i > 0, "缺官方 cmdKey 全集"
         for k in ("fTkC", "remote_ac_ctrl_new", "remote_central_lock_lock",
                   "remote_central_lock_unlock", "remote_charging_start",

@@ -32,6 +32,13 @@ class _LiApiError(RuntimeError):
     pass
 
 
+def _response_code_ok():
+    """切片 exec 的 ns 里没有模块级助手，直接取真实实现（避免复刻漂移）。"""
+    from .test_hmi_platform_mesh import _load_li_api
+
+    return _load_li_api().response_code_ok
+
+
 def _probe_method():
     src = LI_API.read_text(encoding="utf-8")
     for node in ast.walk(ast.parse(src)):
@@ -40,7 +47,8 @@ def _probe_method():
                 if (isinstance(sub, ast.FunctionDef)
                         and sub.name == "probe_realtime_state"):
                     ns = {"__name__": "lx", "__package__": "lx",
-                          "_LOGGER": logging.getLogger("probe_test")}
+                          "_LOGGER": logging.getLogger("probe_test"),
+                          "response_code_ok": _response_code_ok()}
                     exec(compile(ast.Module(body=[sub], type_ignores=[]),
                                  "<probe>", "exec"), ns)
                     return type("C", (), {"probe_realtime_state": ns["probe_realtime_state"]})

@@ -11,6 +11,7 @@ from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
 from .const import DOMAIN
 from .entity_helper import route_id_of_vin
+from .flag_values import coerce_flag_number
 from .gate import require_control
 from .vehicle_hpcm import get_hpcm
 
@@ -30,8 +31,55 @@ TEMPERATURES = {"cool": ("frgClTmp", -6, 15), "heat": ("frgHtTmp", 35, 50)}
 V1_TEMPERATURES = {**TEMPERATURES, "cool": ("frgClTmp", 0, 7)}
 
 
+def _code_int(value: object) -> int | None:
+    """VSS 数值代号的整数形态；空值 / 认不出的 → None（**不猜 0**）。
+
+    ★ 2026-12-26（自检第 47 轮）：`_read` 原先裸 `int(signal.get("value"))`。
+      VSS 的值一律以字符串回来，且偶发小数形态（第 39/45 轮已实证 `"1.0"` /
+      `"0.0"` 这类），`int("0.0")` 直接 ValueError → 被 `except` 吞成 None：
+        · `fridge_status` = `"0.0"` → `_power()` 返回 None ⇒ `hvac_mode` /
+          `preset_mode` / 目标温度全成 unknown（用户 L8 有真冰箱，卡片整块
+          变灰，而车里冰箱其实开着）；
+        · `fridge_mode` = `"1.0"` → 工作模式属性成空（制冷/制热分不清）；
+        · `fridge_cool_temp` = `"4294967290.0"`（V2 用无符号编码负数）→
+          `_temperature` 拿不到值，属性同样消失。
+      改用 `flag_values.coerce_flag_number`（同库唯一实现，接受 `1` / `1.0` /
+      `"1.0"` / `" 1 "` / `-1`）。
+
+    ⚠️ 空串要单独挡掉：`coerce_flag_number("")` 走 `_FALSE_WORDS` 返回 **0**，
+      那是「标志位关」的语义；但这里空串的含义是「该信号没上报」，
+      必须给 None（显示 unknown）而不是把冰箱读成「已关闭」。
+    """
+    if value is None:
+        return None
+    if isinstance(value, str) and not value.strip():
+        return None
+    return coerce_flag_number(value)
+
+
+
 def fridge_capability(coordinator, api):
-    """Apply the APK hardware check and return its 0/1/2 capability."""
+    """Apply the APK hardware check and return its 0/1/2 capability.
+
+    ★ 2026-12-26（自检第 40 轮）：这里两处拿 Hpcm 的**原始值**做字符串比较 ——
+      `str(configured) == "1"` 与 `str(hpcm.get("hmi_platform") or "")` 再去比
+      `"1"`。Hpcm 是 `json.loads` 之后的 dict，同一份 JSON 里既有 `"1"` 也有
+      `1` / `1.0` / `"1.0"`（第 39 轮已把这类形态收成 `flag_values.normalize_code`
+      唯一实现，但这里没跟上）。后果：
+        · 有冰箱的车（`hc_car_refrigeratory` = `1.0`）→ `"1.0" != "1"`
+          ⇒ 判「没有冰箱」⇒ **冰箱实体整个不建**（用户 L8 真有冰箱）；
+        · 8797 车（`hmi_platform` = `1.0`）在 VSS 缓存未到位、只能取 Hpcm 兜底
+          时 ⇒ `"1.0" != "1"` ⇒ 归到 V1 策略（0..7 区间 + 读侧减 1）而不是 V2；
+        · 脏平台值（`"N/A"` / `"  "`）非空 ⇒ 仍建出 V1 冰箱实体，而
+          `if not platform` 的本意是「平台未知就不建」；反过来 JSON 数字 `0`
+          又被 `or ""` 当假值吞掉（同一件事两种结论）。
+      统一走 `normalize_code`：认不出的形态（含 bool、`"N/A"`）归一成 ""，
+      `0` 视同「未配置」（`VehicleHpcm.hmi_platform` 的 `or "0"` 兜底也是这个
+      含义，真实平台代号只见过 1..6）⇒ 两者都按能力 0 处理；其余代号
+      「只有精确的 1 才算有冰箱 / 才算 8797」，结论与旧实现逐形态一致。
+    """
+    from .flag_values import normalize_code
+
     hpcm = get_hpcm(coordinator)
     configured = hpcm.get("hc_car_refrigeratory")
     if configured is None:
@@ -44,11 +92,11 @@ def fridge_capability(coordinator, api):
                 return 0
         supported = isinstance(config, dict) and config.get("vehRefrigerator") == "LI1"
     else:
-        supported = str(configured) == "1"
+        supported = normalize_code(configured) == "1"
     if not supported:
         return 0
-    platform = api._hmi_platform() or str(hpcm.get("hmi_platform") or "")
-    if not platform:
+    platform = normalize_code(api._hmi_platform() or hpcm.get("hmi_platform"))
+    if not platform or platform == "0":
         return 0
     return 2 if platform == "1" else 1
 
@@ -81,11 +129,9 @@ class FridgeClimate(CoordinatorEntity, ClimateEntity):
         self._attr_unique_id = f"{DOMAIN}_{route_id_of_vin(vin)}_fridge_climate"
 
     def _read(self, key):
+        """VSS 数值代号 → int；信号缺失或形态认不出 → None（见 `_code_int`）。"""
         signal = ((self.coordinator.data or {}).get("vss") or {}).get(key) or {}
-        try:
-            return int(signal.get("value"))
-        except (ValueError, TypeError):
-            return None
+        return _code_int(signal.get("value"))
 
     def _number(self, key):
         raw = self._read(key)

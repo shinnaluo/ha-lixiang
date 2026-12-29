@@ -9,6 +9,8 @@ import tempfile
 import threading
 import time
 
+from .codes import code_is_ok
+
 DEFAULT_GATEWAY = ("iot-cloud-proxy-service-cell0.chehejia.com", 11026)
 SERVICE = "limesh-cloud-proxy-shs"
 INTERVAL = 10
@@ -107,7 +109,9 @@ class Gateway:
             self.last = time.monotonic()
             try:
                 result = api.get_vehicle_gns(self.vin, timeout)
-                if type(result.get("code")) is not int or result["code"] != 0:
+                # ★ 第 60 轮：原来 `type(code) is not int or code != 0` ——
+                #   `"0"`/`0.0` 都落空 ⇒ 网关发现静默回落默认地址且不报错。
+                if not code_is_ok(result.get("code"), allow_missing=False):
                     raise ValueError
                 data = result["data"]
                 endpoint = select_gateway(data)

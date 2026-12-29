@@ -9,7 +9,6 @@ VSS 路径全集见 docs/VSS路径全集_20260922.md
 from __future__ import annotations
 
 import json
-from datetime import datetime
 import logging
 from typing import Any
 
@@ -153,6 +152,63 @@ _MAINT_FIELDS: tuple[tuple[str, str], ...] = (
 #   isAgentMaintenance / timeValid / langName
 
 
+def _maint_num(value: object) -> float | None:
+    """JSON 数值的浮点形态（数字 / 数字字符串）；bool 与认不出的 → None。
+
+    ★ 2026-12-26（自检第 42 轮）：保养项 JSON 里的数值有三种形态 —— JSON
+      数字（`json.loads` 后是 int/float，如 `12` / `12.0`）与字符串（`"12"` /
+      `"12.0"`）。旧实现一律 `int(v)`，于是 `"12.0"` / `"10000.0"` 抛 ValueError
+      被 `continue` 吞掉 → 「保养周期月数 / 保养周期里程」整条属性**静默消失**
+      （用户看到的是卡片上少一行，没有任何提示）。这里统一按浮点读。
+      `bool` 一律不认 —— `True` 曾被当成 1 毫秒/1 天。
+    """
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        num = float(value)
+    elif isinstance(value, str):
+        try:
+            num = float(value.strip())
+        except ValueError:
+            return None
+    else:
+        return None
+    # NaN（`float("nan")` / `"nan"`）：`nan < 0` 与 `nan > 36500` 都是 False，
+    # 会漏过天数上下限检查，直接 f"{nan:.0f} 天" → 用户看到「nan 天」。
+    return None if num != num else num
+
+
+def _maint_code(value: object) -> str:
+    """整数代号的十进制串（`20270719` / `20270719.0` / `"20270719.0"` 同解）。
+
+    复用 `flag_values.normalize_code`（第 39 轮的唯一实现）；认不出（`"--"`、
+    负数哨兵、非数字串）→ `""`，由调用方跳过该属性。
+    """
+    try:
+        from .flag_values import normalize_code
+    except (ImportError, KeyError):
+        # KeyError：单测把这段源码裸 exec（没有 __name__）时相对导入会这样失败
+        from flag_values import normalize_code  # type: ignore[no-redef]
+
+    return normalize_code(value)
+
+
+def _maint_flag(value: object) -> bool | None:
+    """保养项「是否显示」开关 → bool；认不出 → None（**不猜「否」**）。
+
+    ★ 旧实现 `str(v) in ("1", "True", "true")`：JSON 数字 `1.0`、字符串
+      `"1.0"` / `" true "` 全部落空 → 明明 App 里显示这一项，属性却写「否」；
+      认不出的值（`"N/A"`）也被断言成「否」，等于对用户撒谎。
+    """
+    try:
+        from .flag_values import as_flag
+    except (ImportError, KeyError):
+        # KeyError：单测把这段源码裸 exec（没有 __name__）时相对导入会这样失败
+        from flag_values import as_flag  # type: ignore[no-redef]
+
+    return as_flag(value)
+
+
 def _maint_attrs(o: dict) -> dict:
     """把保养项 JSON 转成可读属性。
 
@@ -174,10 +230,10 @@ def _maint_attrs(o: dict) -> dict:
 
         if src == "maintainLeftDays":
             # 毫秒 → 天（负数/极大值 = 无期限，不展示）
-            try:
-                days = float(v) / 86400000.0
-            except (TypeError, ValueError):
+            ms = _maint_num(v)
+            if ms is None:
                 continue
+            days = ms / 86400000.0
             if days < 0 or days > 36500:        # 负数或 >100 年 → 视为无期限
                 continue
             out["剩余天数"] = f"{days:.0f} 天"
@@ -185,14 +241,17 @@ def _maint_attrs(o: dict) -> dict:
             continue
 
         if src == "maintainDueDate":
-            s = str(v).strip()
+            s = _maint_code(v)                   # 20270719 / 20270719.0 / "…" 同解
             if not s.isdigit() or len(s) != 8:
-                continue                         # "--" 等 → 不输出
+                continue                         # "--" / 7 位 / 哨兵 → 不输出
             out["到期日"] = f"{s[:4]}-{s[4:6]}-{s[6:]}"
             continue
 
         if src == "maintenanceValid":
-            out["是否显示"] = "是" if str(v) in ("1", "True", "true") else "否"
+            flag = _maint_flag(v)
+            if flag is None:
+                continue                         # 认不出 → 不写该属性（不猜「否」）
+            out["是否显示"] = "是" if flag else "否"
             continue
 
         if src == "mileageSource":
@@ -203,11 +262,11 @@ def _maint_attrs(o: dict) -> dict:
         # 无时间项的保养（如火花塞只看里程）用哨兵值表示"无周期"，
         # 实测 periodMonth = -2147483647。原样上抛对用户是纯噪音。
         if src in ("periodMonth", "periodMileage"):
-            try:
-                if int(v) <= 0 or int(v) >= 2147483647:
-                    continue
-            except (TypeError, ValueError):
+            n = _maint_num(v)                    # "12.0" 曾被 int() 抛 ValueError 吞掉
+            if n is None or n <= 0 or n >= 2147483647:
                 continue
+            out[label] = int(n)                  # 归成整数，别露出 "12.0"
+            continue
 
         out[label] = v
     return out
@@ -593,26 +652,29 @@ def _vehicle_info(data: dict) -> dict:
     return {}
 
 
-def _signal_age(ts: str | None) -> str | None:
+def _signal_age(ts: object) -> str | None:
     """把上报时间戳转成可读的年龄字符串（如 "5 分钟前" / "3 天前"）。
 
     ★ 2026-09-23：用于 extra_state_attributes —— 让用户能判断数据是否新鲜，
       而不改变实体状态（避免"实体突然变 unknown"的负面体验）。
 
-    ts 格式："2026-09-23 20:15:32"（VSS 的 tsFormat）
+    ★ 2026-12-27（自检第 62 轮）：旧实现自己按 `%Y-%m-%d %H:%M:%S` 硬解析
+      （只取前 19 字符），只认 X 系的本地时间文本 —— M 系（理想 ONE）的 ts 是 epoch 数字串
+      ⇒ 解析必失败，整辆车的「数据年龄」属性**静默缺失**；带 ISO "T" 分隔 /
+      小数秒的文本同样缺失。解析与「本机挂钟相减」收口到
+      `flag_values.age_seconds`（复用第 61 轮的形态识别），本函数只管文案。
+
     返回 None 表示 ts 无效（空/0/无法解析）。
     """
-    if not ts:
-        return None
-    t = str(ts).strip()
-    if t in ("", "0"):
-        return None
     try:
-        dt = datetime.strptime(t[:19], "%Y-%m-%d %H:%M:%S")
-    except (ValueError, TypeError):
+        from .flag_values import age_seconds
+    except (ImportError, KeyError):   # 单测裸 exec 片段时相对导入会失败
+        from flag_values import age_seconds   # type: ignore[no-redef]
+
+    total = age_seconds(ts)
+    if total is None:
         return None
-    delta = datetime.now() - dt
-    secs = int(delta.total_seconds())
+    secs = int(total)
     if secs < 0:
         return "刚刚"
     if secs < 60:

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 from datetime import timedelta
 
@@ -11,10 +12,8 @@ from homeassistant.exceptions import ConfigEntryAuthFailed
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 
 from .const import scan_interval_seconds, DOMAIN, LOGGER_NAME, SCAN_INTERVAL_SECONDS, TASK_POLL_INTERVAL_SECONDS, TASK_FORCE_REFRESH_COOLDOWN
-from .const import (
-    CONF_ENABLE_TASK_MASTER,
-    DEFAULT_ENABLE_TASK_MASTER,
-)
+from .entity_helper import task_master_enabled as _task_master_enabled_opt
+from .flag_values import coerce_flag_number
 from .pake_login import is_credential_rejection
 from .m01_state import map_realtime_state
 from .signals import VSS_PATHS_COMPAT as VSS_PATHS
@@ -54,6 +53,54 @@ _TASK_PERMANENT_CODES: tuple[str, ...] = ()
 
 #: 需要【拉长退避】的错误码（不是永久失败，只是别刷屏）
 _TASK_SLOW_CODES = ("120009",)
+
+
+_VEHICLE_ACCOUNTS_PATH = "Vehicle.Account.Cloud.VehicleAccounts"
+
+
+def _extract_owner_account_id(raw_accounts) -> str | None:
+    """从 Vehicle.Account.Cloud.VehicleAccounts 提取车主 AccountId.
+
+    典型格式：{"353...": {"role": "X01-owner", "bindAtStamp": ...},
+               "353...": {"role": "control-sharer", ...}}
+    优先返回 role 含 owner 的账号（实测车机上报的偏好值挂在车主账号下，
+    共享账号返回云端默认值 ts=0）；兜底返回首个非空账号 ID。
+    """
+    if raw_accounts in (None, ""):
+        return None
+    obj = raw_accounts
+    if isinstance(obj, str):
+        try:
+            obj = json.loads(obj)
+        except (ValueError, TypeError):
+            return None
+    if isinstance(obj, dict):
+        fallback: str | None = None
+        for aid, info in obj.items():
+            s = str(aid or "").strip()
+            if not s:
+                continue
+            if fallback is None:
+                fallback = s
+            role = str(info.get("role") or "") if isinstance(info, dict) else ""
+            if "owner" in role.lower():
+                return s
+        return fallback
+    if isinstance(obj, list):
+        fallback = None
+        for item in obj:
+            if not isinstance(item, dict):
+                continue
+            s = str(item.get("accountId") or item.get("id") or "").strip()
+            if not s:
+                continue
+            if fallback is None:
+                fallback = s
+            role = str(item.get("role") or "")
+            if "owner" in role.lower():
+                return s
+        return fallback
+    return None
 
 
 def _is_permanent_task_error(msg: str) -> bool:
@@ -125,6 +172,71 @@ def _compute_fn(expr: str):
     return fn
 
 
+def _apply_derived_signals(vss: dict) -> None:
+    """就地补齐虚拟别名信号与派生信号（`path=""` 的两类）。
+
+    ★ 自检第 50 轮：原来这段只写在 `_async_update_data` 的【正常 VSS 成功路径】
+      里。M 系（理想ONE/M01）的 `vss:get-batch` 恒返 503，正常路径根本走不到 ——
+      数据全靠 `except` 分支里的 real-time-state 映射，而那个分支只做了
+      `data["vss"] = dict(mapped)`，**没有补别名/派生** → 两个 `universal=True`
+      的派生实体在 ONE 上永久 unknown：
+        · `range_total_cltc/wltc`（`_sum_range`：纯电续航 + 燃油续航，
+          ONE 的 real-time-state 里 `range_elec_cltc` / `range_fuel_cltc` 都有）；
+        · `charge_power`（`_charge_power`：AC 电压 × 电流 / 1000，
+          ONE 的 `charge_voltage_ac` / `charge_current_ac` 都有）。
+      两条数据路径现在共用这一个实现，避免再次「只补一条」。
+
+    调用方保证传入的是**信号键**空间（`{信号键: {"value","ts"}}`），不是 VSS 路径。
+    """
+    # ① 虚拟别名信号（同一个 VSS 路径被两种消费者语义需要时，如：
+    #    lock_front_trunk 是「锁」、door_front_trunk 是「门」）——
+    #    只声明一次路径、其余用别名复制值，既满足 test_paths_unique
+    #    又不重复请求同一路径。
+    for _k, _spec in _SIGNALS.items():
+        _alias = getattr(_spec, "alias_signal", None)
+        if _alias and _alias in vss:
+            vss[_k] = vss[_alias]
+    # ② 派生信号（path="" + compute）
+    #    不从 VSS 取，而是用其他信号算。典型用例：range_total = PureElec + Fuel
+    #    （App 反编译证实服务端不返回 EnduranceMil 路径）。
+    #    ★ 2026-10-10 修：compute 字符串里的函数（如 _sum_range）定义在
+    #      signals 模块 —— eval 必须带上它的 globals，否则 NameError
+    #      （实测：range_total_cltc/wltc 一直 unknown），见 `_compute_fn`。
+    for _k, _spec in _SIGNALS.items():
+        _compute = getattr(_spec, "compute", None)
+        if _compute and _k not in vss:
+            try:
+                _raw = _compute_fn(_compute)(vss)
+                vss[_k] = {"value": _raw, "computed": True}
+                # ★ 2026-12-09：这条日志的入参（列表推导）原来不管 debug
+                #   开没开都要算一遍 —— 先判级别再拼。
+                if _LOGGER.isEnabledFor(10):  # logging.DEBUG
+                    _LOGGER.debug(
+                        "派生信号 %s = %r（输入键 %s）", _k, _raw,
+                        [kk for kk in ("range_elec_cltc", "range_fuel_cltc",
+                                       "range_elec_wltc", "range_fuel_wltc")
+                         if kk in vss] or "无")
+            except Exception as _err:  # noqa: BLE001
+                _LOGGER.debug("派生信号 %s 计算失败: %s", _k, _err)
+
+
+def _polled_stamp() -> str:
+    """「轮询时间」的统一口径：本地时间 `%F %T`，与 `li_api.poll()` 的 `polled_at` 同形。
+
+    ★ 自检第 51 轮：`_async_update_data` 的 M 系（理想ONE/M01）分支原来写
+      `data["vss_polled_at"] = now`，而那里的 `now = time.monotonic()` 是
+      **进程运行时长**的浮点秒 —— 与正常路径 `li_api.poll()` 返回的
+      `time.strftime("%F %T")` 字符串完全不是一个口径。
+      后果：ONE 上每个传感器的「轮询时间」属性（sensor.py 直读
+      `vss_polled_at`）和 diagnostics 的 `vss_polled_at` 显示的是
+      `8123.456789` 这种数字，既不是时间也没法读。
+      现在两条数据路径写入的是同一个格式。
+    """
+    import time as _t
+
+    return _t.strftime("%F %T")
+
+
 def _absent_threshold_polls(interval_seconds: int) -> int:
     """把「缺席多久算不支持」换算成轮数。
 
@@ -133,6 +245,67 @@ def _absent_threshold_polls(interval_seconds: int) -> int:
     if interval_seconds <= 0:
         return ABSENT_POLLS_TO_UNSUPPORTED
     return max(3, int(ABSENT_MINUTES_TO_UNSUPPORTED * 60 / interval_seconds))
+
+
+#: 分频轮询（中频 1h / 低频 24h）拿到**空响应**时的重试间隔。
+#:
+#: ★ 2026-12-26（自检第 43 轮）：空响应过去被当成「拉成功了」—— 缓存被写成
+#:   {}、时间戳推到 now。一次空返回的后果是：
+#:     · 中频实体（充电/胎压/座椅）整整 1 小时没有值 → 显示 unknown；
+#:     · 低频实体（OTA/保养/配置）整整 24 小时没有值；
+#:     · 因为 `data["vss"]` 里没有这些 key，缺席计数每轮 +1，累计到阈值还会
+#:       把它们误判成「该车型不支持（实体将显示为不可用）」并写进 info 日志。
+#:   现在的口径：空响应**不覆盖旧缓存**，时间戳倒推成「RETRY 秒后重试」。
+FREQ_RETRY_SECONDS = 300
+
+
+def _vss_dict(payload: object) -> dict:
+    """`li_api.poll()` 的返回值 → 里面的 `vss` 字典；非 dict / 缺键 / 空 → {}。"""
+    if not isinstance(payload, dict):
+        return {}
+    vss = payload.get("vss")
+    return vss if isinstance(vss, dict) else {}
+
+
+def _store_freq_result(cache: dict, stamps: dict, rid: str, payload: object, *,
+                       now: float, interval: float) -> dict:
+    """把一次分频轮询结果落进缓存，**空响应不覆盖旧缓存**。
+
+    返回本轮实际可用的信号字典（`{}` 表示这次什么都没拿到）：
+
+      · 有数据 → `cache[rid] = 新数据`、`stamps[rid] = now`，返回新数据；
+      · 空响应 → 旧缓存保持不动，`stamps[rid]` 倒推成「`FREQ_RETRY_SECONDS`
+        之后重试」（既不谎报「拉过了」，也不让它等下一个整周期 1h/24h）。
+    """
+    fresh = _vss_dict(payload)
+    if fresh:
+        cache[rid] = fresh
+        stamps[rid] = now
+        return fresh
+    stamps[rid] = now - interval + FREQ_RETRY_SECONDS
+    return {}
+
+
+#: 本月里程 / 本月充电量的刷新周期与失败重试间隔（`_async_update_data` 开头）。
+MONTH_REFRESH_SECONDS = 3600
+MONTH_RETRY_SECONDS = 300
+
+
+def _month_stamp(now: float, had_new: bool, *,
+                 interval: float = MONTH_REFRESH_SECONDS,
+                 retry: float = MONTH_RETRY_SECONDS) -> float:
+    """本月数据的时间戳：**本轮真拿到新数据才推到现在**。
+
+    ★ 第 64 轮：原来写时间戳用「`_mc` 缓存非空」当成功判据 ——
+      而 `_mc = self._month_cache.get(rid) or {}` 里装的是**上一轮**的成功
+      缓存，于是「本轮两个接口全失败」时 `_mc` 依旧非空、时间戳照样写成
+      `now`，注释承诺的「失败 5 分钟重试」根本不生效，整段本月数据要等
+      下一个整周期（1 小时）才会再拉（与第 43 轮「空响应算拉过了」同族）。
+    改法：判据换成「本轮 `get_travel_current_month_km` / `get_charge_*
+    _month_kwh` 是否至少有一个返回了非 None」；没拿到就倒推成
+    「`retry` 秒后重试」，缓存值本身不动（旧值继续可供实体展示）。
+    """
+    return now if had_new else now - interval + retry
 
 
 def _jitter(seconds: int, ratio: float = 0.1) -> int:
@@ -156,6 +329,17 @@ def _vss_failure_is_model_unsupported(err) -> bool:
       → 应按「车型不支持」**一次性**提示，而不是每分钟一条 WARNING。
     """
     return "access_denied" in str(err)
+
+
+def _online_flag(value: object) -> int:
+    """在线信号（5G / xcu / hu-f）→ 1=在线 / 0=离线.
+
+    ★ 自检第 36 轮：vehicle_status 的 VSS 兜底原来走字符串白名单
+      （小写化后只认 "true" 与 "1"）—— 服务端偶发的小数形态 "1.0" /
+      浮点 1.0 / 词形态 "on" 都被判成离线。
+      归一走 `flag_values`；认不出的值仍按 0（= 离线，与改动前口径一致）。
+    """
+    return 1 if coerce_flag_number(value) else 0
 
 
 def _fail_if_credential(err: BaseException) -> None:
@@ -218,9 +402,9 @@ class LiCarCoordinator(DataUpdateCoordinator[dict]):
         # ★ 2026-12-08：任务大师轮询开关。关掉后 `_async_update_data` 完全不碰
         #   任务列表接口（连"非车主"角色判定都省了），任务实体停在最后一次快照。
         #   注意：create/update/delete_task 三个服务不受影响 —— 它们直连接口。
-        self._task_master_enabled = bool(
-            (_opts or {}).get(CONF_ENABLE_TASK_MASTER,
-                              DEFAULT_ENABLE_TASK_MASTER))
+        # ★ 第 35 轮：原来 `bool((_opts or {}).get(...))`，「非空即真」——
+        #   选项存字符串 "false"/"0" 时仍按开启轮询。改走 entity_helper。
+        self._task_master_enabled = _task_master_enabled_opt(entry)
         # ★ 2026-12-08：用户设定的间隔（不含抖动）与离线退避间隔。
         #   运行期按在线状态在两者间切换（见 _adapt_interval）：
         #   离线 → 退避；重新在线 → 立刻回到用户设定值。
@@ -238,6 +422,7 @@ class LiCarCoordinator(DataUpdateCoordinator[dict]):
         self._mid_freq_cache: dict[str, dict] = {}      # route_id → 缓存
         self._low_freq_ts: dict[str, float] = {}
         self._low_freq_cache: dict[str, dict] = {}
+        self._account_id_cache: dict[str, str] = {}
         # ★ 2026-10-02：充电累计量（HTTP，24h 拉一次）—— 给 HA 能源面板
         self._charge_total_ts: dict[str, float] = {}
         self._charge_total_cache: dict[str, float] = {}
@@ -566,9 +751,8 @@ class LiCarCoordinator(DataUpdateCoordinator[dict]):
             if v is None:
                 continue
             seen = True
-            s = str(v).lower()
-            if s in ("true", "1"):
-                return True          # ★ 任一通道在线即在线
+            if coerce_flag_number(v):
+                return True          # ★ 任一通道在线即在线（"1.0"/1.0/"on" 都算）
         if seen:
             return False             # 全部为 False → 离线
         return None                  # 无有效值 → 未知
@@ -702,11 +886,14 @@ class LiCarCoordinator(DataUpdateCoordinator[dict]):
             _last3 = self._month_ts.get(_rid3, 0.0)
             if (_now3 - _last3) > 3600 or _last3 == 0.0:
                 _mc = self._month_cache.get(_rid3) or {}
+                # ★ 第 64 轮：本轮是否真拿到新数据（判据不再看缓存非空）
+                _had_new3 = False
                 _api3 = self.li_api
                 if _api3 is not None and hasattr(_api3, "get_travel_current_month_km"):
                     _tm = await self.hass.async_add_executor_job(
                         _api3.get_travel_current_month_km)
                     if _tm is not None:
+                        _had_new3 = True
                         # ★ 2026-10-02：日明细 + 极值（供里程能耗二级页）
                         _mc["daily"] = _tm.get("daily") or []
                         _mc["single_far"] = _tm.get("single_far")
@@ -721,6 +908,7 @@ class LiCarCoordinator(DataUpdateCoordinator[dict]):
                     _tc = await self.hass.async_add_executor_job(
                         _api3.get_charge_current_month_kwh)
                     if _tc is not None:
+                        _had_new3 = True
                         _mc["month_charge_kwh"] = _tc.get("total_kwh")
                         # ★ 2026-10-08：次数须含全部 4 种类型（含理想超充）；
                         #   优先用 total_times，兼容旧返回结构
@@ -728,11 +916,13 @@ class LiCarCoordinator(DataUpdateCoordinator[dict]):
                             (_tc.get("dc_times") or 0) + (_tc.get("ac_times") or 0))
                 if _mc:
                     self._month_cache[_rid3] = _mc
-                    self._month_ts[_rid3] = _now3
                     _LOGGER.info("本月数据更新: 里程=%s km 充电=%s kWh",
                                  _mc.get("month_km"), _mc.get("month_charge_kwh"))
-                else:
-                    self._month_ts[_rid3] = _now3 - 3600 + 300   # 失败 5 分钟重试
+                # ★ 第 64 轮：时间戳只看「本轮有没有新数据」——
+                #   原来用 `if _mc:`（非空缓存）判成功，上一轮的旧缓存会让
+                #   「本轮全失败」也算拉过了 ⇒ 失败不再 5 分钟重试，
+                #   整段本月数据空转 1 小时。
+                self._month_ts[_rid3] = _month_stamp(_now3, _had_new3)
             _mcd = self._month_cache.get(_rid3) or {}
             _month_fields = {
                 "month_km": _mcd.get("month_km"),
@@ -900,6 +1090,10 @@ class LiCarCoordinator(DataUpdateCoordinator[dict]):
                 data["vss"] = prev or {}
                 data["vss_polled_at"] = (self.data or {}).get("vss_polled_at")
                 data["vss_skipped"] = "车辆离线，跳过完整轮询"
+                # ★ 自检第 53 轮：车型「不上报该信号」是常量属性，不该随本轮
+                #   成败消失 —— sensor 读不到这个键就当「全支持」，于是已判定
+                #   不支持的实体在每次离线轮询里闪回 available。
+                data["unsupported_keys"] = set(self._unsupported)
                 _LOGGER.debug("车辆离线，跳过完整轮询（保留 %d 个信号）",
                               len(data["vss"]))
                 data["charge_total_kwh"] = _charge_kwh
@@ -946,32 +1140,79 @@ class LiCarCoordinator(DataUpdateCoordinator[dict]):
             #   兜底路径会被一轮轮重复追加进缓存（越跑越长）。
             hi_paths = [*hi_paths, *self._fallback_paths()]
 
+            _aid_cache = getattr(self, "_account_id_cache", None)
+            if _aid_cache is None:
+                _aid_cache = {}
+                self._account_id_cache = _aid_cache
+            _rid = self._rid()
+
+            def _tpl_vars() -> dict[str, str]:
+                aid = _aid_cache.get(_rid)
+                return {"AccountId": aid} if aid else {}
+
+            def _poll_vss(paths: list[str], tv: dict[str, str]) -> dict:
+                if tv:
+                    return self.li_api.poll(paths, template_vars=tv)
+                return self.li_api.poll(paths)
+
             try:
+                _tv = _tpl_vars()
                 # 高频：每轮都拉
                 vss = await self.hass.async_add_executor_job(
-                    self.li_api.poll, hi_paths
+                    _poll_vss, hi_paths, _tv
                 )
                 # 中频：1 小时一次
                 if need_mid and mid_paths:
                     mid_vss = await self.hass.async_add_executor_job(
-                        self.li_api.poll, mid_paths)
-                    self._mid_freq_cache[self._rid()] = mid_vss.get("vss") or {}
-                    self._mid_freq_ts[self._rid()] = now
-                    _LOGGER.debug("拉取中频信号 %d 个（充电/胎压/座椅）",
-                                  len(self._mid_freq_cache))
-                _mid = self._mid_freq_cache.get(self._rid())
+                        _poll_vss, mid_paths, _tv)
+                    # ★ 自检第 43 轮：空响应不推进缓存/时间戳（旧实现写 {} + now
+                    #   ⇒ 中频实体空 1 小时，还被缺席计数误判「不支持」）。
+                    if _store_freq_result(self._mid_freq_cache, self._mid_freq_ts,
+                                          _rid, mid_vss, now=now,
+                                          interval=self.MID_FREQ_INTERVAL):
+                        _LOGGER.debug("拉取中频信号 %d 个（充电/胎压/座椅）",
+                                      len(self._mid_freq_cache))
+                    else:
+                        _LOGGER.debug(
+                            "中频信号本轮返回空，保留旧缓存，%d s 后重试",
+                            FREQ_RETRY_SECONDS)
+                _mid = self._mid_freq_cache.get(_rid)
                 if _mid:
                     vss["vss"].update(_mid)
 
                 # 低频：24 小时一次
                 if need_low and lo_paths:
                     lo_vss = await self.hass.async_add_executor_job(
-                        self.li_api.poll, lo_paths)
-                    self._low_freq_cache[self._rid()] = lo_vss.get("vss") or {}
-                    self._low_freq_ts[self._rid()] = now
-                    _LOGGER.debug("拉取低频信号 %d 个（OTA/保养/配置）",
-                                  len(self._low_freq_cache))
-                _low = self._low_freq_cache.get(self._rid())
+                        _poll_vss, lo_paths, _tv)
+                    _lo_map = _vss_dict(lo_vss)
+                    # ★ 从 VehicleAccounts 解析车主 AccountId，供 templatePaths 使用
+                    _va_sig = _lo_map.get(_VEHICLE_ACCOUNTS_PATH)
+                    _owner_aid = _extract_owner_account_id(
+                        _va_sig.get("value") if isinstance(_va_sig, dict) else _va_sig
+                    )
+                    if _owner_aid:
+                        _aid_cache[_rid] = _owner_aid
+                        _pending_tpl = [
+                            p for p in lo_paths
+                            if "{{" in p and p not in _lo_map
+                        ]
+                        if _pending_tpl:
+                            _tpl_vss = await self.hass.async_add_executor_job(
+                                _poll_vss, _pending_tpl, {"AccountId": _owner_aid}
+                            )
+                            _lo_map.update(_vss_dict(_tpl_vss))
+                    # ★ 自检第 43 轮：同上 —— 一次空返回曾让低频实体（OTA/保养/
+                    #   配置）整整 24 小时没有值；且只认「本轮真拿到帧」为成功。
+                    if _store_freq_result(self._low_freq_cache, self._low_freq_ts,
+                                          _rid, {"vss": _lo_map}, now=now,
+                                          interval=self.LOW_FREQ_INTERVAL):
+                        _LOGGER.debug("拉取低频信号 %d 个（OTA/保养/配置）",
+                                      len(self._low_freq_cache))
+                    else:
+                        _LOGGER.debug(
+                            "低频信号本轮返回空，保留旧缓存，%d s 后重试",
+                            FREQ_RETRY_SECONDS)
+                _low = self._low_freq_cache.get(_rid)
                 if _low:
                     vss["vss"].update(_low)
                 # 反转: {实体key: {"value":..,"ts":..}} 方便实体取值
@@ -996,39 +1237,10 @@ class LiCarCoordinator(DataUpdateCoordinator[dict]):
                     if _mapped:
                         for _k, _v in _mapped.items():
                             data["vss"].setdefault(_k, _v)
-                # ★ 2026-09-28：虚拟别名信号（path="" + alias_signal）
-                #   同一个 VSS 路径被两种消费者语义需要时（如前备箱：
-                #   lock_front_trunk 是「锁」、door_front_trunk 是「门」），
-                #   只声明一次路径、其余用别名复制值 ——
-                #   既满足 test_paths_unique，又不重复请求同一路径。
-                for _k, _spec in _SIGNALS.items():
-                    _alias = getattr(_spec, "alias_signal", None)
-                    if _alias and _alias in data["vss"]:
-                        data["vss"][_k] = data["vss"][_alias]
-
-                # ★ 2026-09-30：派生信号（path="" + compute）
-                #   不从 VSS 取，而是用其他信号算。
-                #   典型用例：range_total = PureElec + Fuel
-                #   （App 反编译证实服务端不返回 EnduranceMil 路径）。
-                #   ★ 2026-10-10 修：compute 字符串里的函数（如 _sum_range）
-                #     定义在 signals 模块 —— eval 必须带上它的 globals，
-                #     否则 NameError（实测：range_total_cltc/wltc 一直 unknown）。
-                for _k, _spec in _SIGNALS.items():
-                    _compute = getattr(_spec, "compute", None)
-                    if _compute and _k not in data["vss"]:
-                        try:
-                            _raw = _compute_fn(_compute)(data["vss"])
-                            data["vss"][_k] = {"value": _raw, "computed": True}
-                            # ★ 2026-12-09：这条日志的入参（列表推导）原来
-                            #   不管 debug 开没开都要算一遍 —— 先判级别再拼。
-                            if _LOGGER.isEnabledFor(10):  # logging.DEBUG
-                                _LOGGER.debug(
-                                    "派生信号 %s = %r（输入键 %s）", _k, _raw,
-                                    [kk for kk in ("range_elec_cltc", "range_fuel_cltc",
-                                                   "range_elec_wltc", "range_fuel_wltc")
-                                     if kk in data["vss"]] or "无")
-                        except Exception as _err:  # noqa: BLE001
-                            _LOGGER.debug("派生信号 %s 计算失败: %s", _k, _err)
+                # ★ 2026-09-28 / 09-30：虚拟别名信号 + 派生信号
+                #   （实现见 `_apply_derived_signals` —— M 系 real-time-state
+                #   分支共用同一份，别在这里再写一遍）
+                _apply_derived_signals(data["vss"])
 
                 data["vss_polled_at"] = vss.get("polled_at")
                 # 普通 VSS 成功路径也要回填，供车控按本车 Hpcm 选择通道。
@@ -1059,7 +1271,6 @@ class LiCarCoordinator(DataUpdateCoordinator[dict]):
                                         "判定该车型不支持（实体将显示为不可用）",
                                         _k, _n)
                                 self._unsupported.add(_k)
-                data["unsupported_keys"] = set(self._unsupported)
                 # ★ 2026-09-24 修复：basics 缺失/为空时用 VSS 连接信号兜底
                 #
                 #   bug：原条件是 `"vehicle_status" not in data`，
@@ -1077,8 +1288,7 @@ class LiCarCoordinator(DataUpdateCoordinator[dict]):
                     for _k in ("online_5g", "online_xcu", "online_huf"):
                         _sig = data["vss"].get(_k)
                         if _sig and _sig.get("value") is not None:
-                            _v = str(_sig["value"]).strip().lower()
-                            data["vehicle_status"] = 1 if _v in ("true", "1") else 0
+                            data["vehicle_status"] = _online_flag(_sig["value"])
                             _LOGGER.debug(
                                 "vehicleStatus 缺失，用 %s 兜底 → %s",
                                 _k, data["vehicle_status"])
@@ -1090,8 +1300,7 @@ class LiCarCoordinator(DataUpdateCoordinator[dict]):
                     for _k in ("online_5g", "online_xcu", "online_huf"):
                         _sig = (data.get("vss") or {}).get(_k)
                         if _sig and _sig.get("value") is not None:
-                            _v = str(_sig["value"]).strip().lower()
-                            data["vehicle_status"] = 1 if _v in ("true", "1") else 0
+                            data["vehicle_status"] = _online_flag(_sig["value"])
                             break
             except Exception as err:  # noqa: BLE001
                 _fail_if_credential(err)
@@ -1113,13 +1322,25 @@ class LiCarCoordinator(DataUpdateCoordinator[dict]):
                         _fail_if_credential(_err_m)
                         _LOGGER.debug("M 系 real-time-state 拉取失败: %s", _err_m)
                         _mapped_m = None
-                    data["vss"] = dict(_mapped_m or {})
-                    data["vss_polled_at"] = now
+                    # 第 52 轮：空映射沿用上一帧（同离线分支），不清空整帧
+                    _prev_m = (self.data or {}).get("vss") or {}
+                    data["vss"] = dict(_mapped_m or _prev_m)
+                    if not _mapped_m:
+                        data["vss_skipped"] = "real-time-state 无数据，沿用上一帧"
+                    # 第 51 轮：`now` 是 monotonic 浮点秒，改走 _polled_stamp()
+                    data["vss_polled_at"] = (
+                        _polled_stamp() if _mapped_m
+                        else (self.data or {}).get("vss_polled_at")
+                    )
                     # ★ 2026-10-18：回填给 li_api —— 「预约充电开关」这类同步写
                     #   接口要读当前模式/时间，只改开关位（否则会清掉用户预约）。
                     _api_m = getattr(self, "li_api", None)
                     if _api_m is not None and hasattr(_api_m, "set_last_vss"):
                         _api_m.set_last_vss(data["vss"])
+                    # ★ 自检第 50 轮：这条 M 系分支原来只铺映射值，
+                    #   别名/派生信号（range_total_*、charge_power）就永远没有
+                    #   —— ONE 靠 real-time-state 走的就是这里。与成功路径对齐。
+                    _apply_derived_signals(data["vss"])
                     if _mapped_m:
                         self._absent_count.clear()
                         # ★ 2026-10-17：「在线状态」实体读的是**顶层** vehicle_status
@@ -1157,8 +1378,21 @@ class LiCarCoordinator(DataUpdateCoordinator[dict]):
                     if not _skip_vss_warn:
                         _LOGGER.warning("VSS 实时信号轮询失败: %s", err)
 
+                # ★ 2026-12-28：X 系 VSS 轮询失败（偶发 401 / 网络抖动）时，
+                #   保留上一帧 vss —— 否则 data 里没有 "vss" 键，所有实体一闪
+                #   变成 unavailable（直到下一次轮询成功）。M 系已在上面用
+                #   real-time-state 填过 data["vss"]，这里只处理非 M 系。
+                if not getattr(self, "_use_realtime_state", False) and not data.get("vss"):
+                    _prev = (self.data or {}).get("vss") if self.data else None
+                    data["vss"] = dict(_prev or {})
+                    data["vss_polled_at"] = (self.data or {}).get("vss_polled_at")
+                    if _prev:
+                        data["vss_skipped"] = "VSS 轮询失败，保留上一帧"
 
-
+        # ★ 自检第 53 轮：这个键原来只在 try 成功路径里写 → 异常/M 系分支
+        #   （理想ONE 恒 503）和离线分支都缺它，sensor 读不到就当作「全支持」。
+        #   判定结果挂在 `self._unsupported` 上，本来就不分本轮成败，收口到尾部。
+        data["unsupported_keys"] = set(self._unsupported)
         data["charge_total_kwh"] = _charge_kwh
         data["tasks"] = _tasks
         data["task_error"] = self._task_error.get(self._rid())

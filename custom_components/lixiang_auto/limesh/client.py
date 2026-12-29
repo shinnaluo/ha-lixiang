@@ -12,10 +12,20 @@ from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.asymmetric import ec
 
 from .auth import AuthorizationError, REAUTH, load_credentials, vss_token
+from .codes import code_int, flag_state
 from .gns import DEFAULT_GATEWAY
 from .relay import Relay, open_socket, remaining
 
 _LOGGER = logging.getLogger(__name__)
+
+# 场景模式（xmode）progress 事件码：还在执行中，等 done，不要当失败。
+_XMODE_PROGRESS_CODE = 3029
+
+
+# ★ 2026-12-27（自检第 60 轮）：形态归一的实现搬到 ``limesh/codes.py``，
+#   与网关发现 / KMS 授权 / 签名派生共用一份；这里保留原名字（调用点不动）。
+_code_int = code_int
+_flag_state = flag_state
 
 
 class _SyncFailure(Exception):
@@ -140,6 +150,9 @@ def result(updates, job):
     Seat/AC jobs may return their terminal success as a ``progress`` update
     with ``code=0, success=true`` and never send a separate ``done`` update.
     Accept both record kinds; only an unambiguous success payload does so.
+
+    ★ 2026-12-27：``code`` / ``success`` 一律先归一（``_code_int`` / ``_flag_state``），
+    兼容 ``0.0``、``"0.0"``、``" 0 "`` 这类数值形态；认不出的码仍按失败处理，不猜成功。
     """
     for update in updates:
         match update:
@@ -149,21 +162,19 @@ def result(updates, job):
                         part = json.loads(part)
                     if not isinstance(part, dict) or "code" not in part:
                         continue
-                    code = part["code"]
-                    if str(code) == "0" and part.get("success") is True:
+                    code = _code_int(part["code"])
+                    success = _flag_state(part.get("success"))
+                    if code == 0 and success is True:
                         return True
                     # ★ 2026-12-22：场景模式（xmode）progress 事件码 3029
                     #   "VEHICLE_SUCCESS_XMODE_PROGRESSING" = 还在执行中（App 的
                     #   history 全是 progress(3029) 之后才来 done(code=0 SUCCESS)）→
                     #   继续等 done，不要当失败。
-                    if str(code) == "3029":
+                    if code == _XMODE_PROGRESS_CODE:
                         continue
-                    if str(code) != "0" or part.get("success") is False:
-                        safe = (
-                            int(code)
-                            if str(code).lstrip("-").isdigit() and len(str(code)) <= 6
-                            else None
-                        )
+                    if code != 0 or success is False:
+                        # 码长度上限沿用原口径（超过 6 位的不当业务码透出）
+                        safe = code if code is not None and abs(code) <= 999999 else None
                         msg = part.get("msg") or ""
                         detail = msg.strip() if isinstance(msg, str) else ""
                         raise ControlError("LiMesh 车辆执行失败", safe, detail=detail)

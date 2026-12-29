@@ -4,6 +4,53 @@
 
 ---
 
+## [1.8.9] — 2026-12-29
+
+合并上游 `9b0926cd → 0b48021`（13 个提交 / 20 个文件，上游 1.8.11 → 1.8.14），
+并把此前只留在本地的代码自检第 19–64 轮（46 处修复）一并带上。
+
+### 合并进来的（上游）
+
+- **VSS 轮询偶发失败时保留上一帧**（PR #185 / 上游 1.8.14）：VSS 偶发 HTTP 401（自动重试一次
+  后仍 401）或网络抖动/SSL 超时时，`except` 分支原来不保留 `vss` → 那一轮所有实体闪成
+  unavailable。现在保留上一帧 `vss` / `vss_polled_at` 并标 `vss_skipped`（诊断可见）。
+  本项目第 43 轮「空响应不推进分频缓存/时间戳」是同一族问题，两侧合并后语义为：
+  **失败保留上一帧**，**分频缓存只在真拿到帧时才推进时间戳**。
+- **续航显示工况（CLTC / WLTC）支持模板路径**（PR #183 / 上游 1.8.13）：带 `{{AccountId}}`
+  的模板路径不再放进 `paths`（服务端 400），改走 `templatePaths: [{templatePath, keyVars}]`；
+  `AccountId` 从 `Vehicle.Account.Cloud.VehicleAccounts` 解析 owner 账号并缓存；补 `CLTCWLTC`
+  翻译（0=CLTC / 1=WLTC）；前端四个卡片按工况自动切换 CLTC / WLTC。
+- **三档方向盘加热**（PR #181 / 上游 1.8.11）：新增 `wheel_heat.py`，`fan.py` / `switch.py`
+  支持关 / 1 / 2 / 3 档，并修正状态门控顺序（上游 `f36d215`）。
+- **移除 app_config 里未使用的 WeChat App ID**（上游 1.8.12）。
+
+### 一并带上（本地代码自检第 19–64 轮，此前只留在本地）
+
+- **M 系（理想 ONE）车控通道补齐**：`send_vehicle_command` 加 `definitive` 明确失败标志；
+  「充电模式」不再被当成「开始充电」；四门锁与开/关成对动作的方向（新模块 `m01_direction.py`）；
+  「授权驾驶」改走 `remote_engine_start`；下发前做 cmdKey 白名单校验。
+- **服务与通知写路径**：通知去重表改有序（满额不再随机丢）、`lixiang_auto.wakeup` 不再把失败
+  吞成成功、服务入参脏值改为明确报错、类服务移出事件循环、按 VIN 批量时单车失败不连坐。
+- **能力判定**：能力表里没配 tag 的功能不再反判「不支持」；`platform` / `hmi_platform` /
+  冰箱能力值统一走 `normalize_code`（`"1.0"` 形态曾让 M 系车控全废、冰箱实体整个不建）。
+- **布尔与代号读法收口**（`flag_values.py`）：`coerce_flag_number` / `as_flag` / `normalize_code` /
+  `timestamp_seconds` / `signal_seconds` / `age_seconds` 成为唯一实现，替换掉三十余处
+  「非空即真」与裸 `int()` / `str()` 比较（预约充电显示关、门锁 unknown、车辆误判离线、
+  「数据年龄」在 M 系从不出现等）。
+- **缓存语义**：分频缓存空响应不推进时间戳（第 43 轮）；月度里程/充电量失败 5 分钟重试、
+  不再拿旧缓存当本轮成功（第 64 轮）；M 系空帧沿用上一帧；`unsupported_keys` 在所有早退分支都写。
+- **LiMesh / HTTP 回执码**：新增 `limesh/codes.py`，`li_api` 的 `_rvc_code_is_ok` /
+  `response_code_ok` 统一认 `"0"` / `0.0` / `"5.0"` 等形态（`str(5.0) != "5"` 曾把已执行
+  成功的命令判成失败，用户会重点一次）。
+- **空调（climate）**：乐观值 TTL 过期即交回 VSS 读数；`ac_on` 读不出时改看风速；回执未知的
+  回读确认改用 `signal_seconds`（epoch 数字串的字典序 ≠ 时间序，曾假确认成功）。
+- **异步与磁盘 IO**：全库「async 函数里同步磁盘 IO」清零（登录页模板、车模图目录、
+  asset-version manifest），守卫测试 `tests/test_async_file_io_guard.py`。
+- **渲染与属性**：档位文案、电池预热、保养属性等各处代号形态兼容（`1.0` / `" 1 "` 不再落空）。
+- 单元测试 2985 → 5220 passed / 23 skipped（新增 40+ 个测试模块）。
+
+---
+
 ## [1.8.8] — 2026-12-26
 
 本轮不改功能集，只做**代码自检与加固**：2026-12-26 00:00–08:00 夜间跑了一轮定时自检，

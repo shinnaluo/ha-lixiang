@@ -38,6 +38,7 @@ from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 from cryptography.hazmat.primitives.serialization import load_der_private_key
 
 from .const import API_APP, APP_LIVIS, APP_LIXIANG, EP_KEY_SUITE_DDES, LOGGER_NAME
+from .limesh.codes import code_is_ok
 
 _LOGGER = logging.getLogger(LOGGER_NAME)
 
@@ -236,9 +237,12 @@ def derive_identity(app_type: str, xdev: str, bearer: str,
         j = json.loads(raw)
     except json.JSONDecodeError as err:
         raise IdentityDeriveError(f"keySuite 响应非 JSON: {raw[:160]}") from err
-    if j.get("code") != 0:
-        raise IdentityDeriveError(
-            f"keySuite code={j.get('code')} msg={j.get('msg') or j.get('message') or ''}")
+    # ★ 第 60 轮：原来直接拿响应里的 code 与整数 0 比较 —— 服务端回 `"0"`/`0.0` 时判失败，
+    #   身份派生直接抛错（集成就起不来）；响应非 dict 时还会抛裸 AttributeError。
+    if not isinstance(j, dict) or not code_is_ok(j.get("code"), allow_missing=False):
+        code = j.get("code") if isinstance(j, dict) else None
+        msg = (j.get("msg") or j.get("message") or "") if isinstance(j, dict) else ""
+        raise IdentityDeriveError(f"keySuite code={code} msg={msg}")
 
     dd = j.get("data") or {}
     ks = dd.get("keySuite") or {}

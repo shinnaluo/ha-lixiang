@@ -81,6 +81,14 @@ try:
 except ImportError:  # pragma: no cover - 单测路径
     LOGGER_NAME = "custom_components.lixiang_auto"  # type: ignore[assignment]
 
+# `flag_values` 是纯函数模块（无 HA 依赖），所以单测路径也能直接导入。
+# ★ 自检第 36 轮：`_is_receiver` 原来用 `in (True, 1, "1", "true")` 白名单，
+#   "1.0" / 1.0 / "on" 这类形态会被漏判 → 走统一归一。
+try:
+    from .flag_values import coerce_flag_number, timestamp_seconds
+except ImportError:  # pragma: no cover - 单测路径
+    from flag_values import coerce_flag_number, timestamp_seconds  # type: ignore[no-redef]
+
 _LOGGER = logging.getLogger(LOGGER_NAME)
 
 
@@ -180,7 +188,7 @@ def _is_receiver(vehicle: dict[str, Any]) -> bool:
       （即按 Owner 处理 —— 与 App 默认分支一致）。
     """
     for key in ("isReceiver", "receiver", "isTransferReceiver"):
-        if vehicle.get(key) in (True, 1, "1", "true"):
+        if coerce_flag_number(vehicle.get(key)):
             return True
     return False
 
@@ -242,8 +250,10 @@ def load_cached_vehicle(config_dir: str) -> dict[str, Any] | None:
         return None
     if not isinstance(d, dict) or not isinstance(d.get("vehicle"), dict):
         return None
-    ts = d.get("saved_at")
-    if not isinstance(ts, (int, float)) or (time.time() - ts) > VEHICLE_CACHE_TTL:
+    # ★ 自检第 54 轮：时间戳先归一。原来 `isinstance(ts, (int, float))` 放行 NaN /
+    #   毫秒 / 未来值，而差值恒负 ⇒ 缓存**永久命中**（换绑或换车后仍用旧 VIN/角色）。
+    ts = timestamp_seconds(d.get("saved_at"))
+    if ts is None or (time.time() - ts) > VEHICLE_CACHE_TTL:
         return None
     return d["vehicle"]
 

@@ -179,8 +179,8 @@ class TestRealWorldRegression:
     def test_bev_fuel_is_unsupported(self):
         """纯电车无燃油 —— 但这是【能源类型】这条明确证据。"""
         feats = [("fuel_level", "燃油量", ("fuelLevel",))]
-        items = cv.capability_view(feats, vss={})
-        # 当前实现未把 energy_type 接进 capability_view 主判定，
-        # 由调用方用 energy_excludes() 组合 —— 这里验证组合用法
-        excluded = cv.energy_excludes("fuel_level", "bev")
-        assert excluded is True
+        # ★ 自检第 31 轮：energy_type 已接进主判定（此前只定义了
+        #   energy_excludes() 却没人调用，纯电车油量停在「信号缺失」）
+        items = {i.key: i for i in cv.capability_view(feats, vss={}, energy_type="bev")}
+        assert items["fuel_level"].status == cv.UNSUPPORTED
+        assert cv.energy_excludes("fuel_level", "bev") is True

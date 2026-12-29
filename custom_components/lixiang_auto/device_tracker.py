@@ -41,6 +41,78 @@ def _haversine_m(a: tuple[float, float], b: tuple[float, float]) -> float:
     return 2 * r * math.asin(math.sqrt(h))
 
 
+# ---------- 原始值归一 ----------
+# ★ 2026-12-26（自检第 26 轮）：服务端 GPS JSON 的数值字段并没有类型保证
+#   （同一份 payload 里 lat 是 28.014 而别处可能是 "0" 字符串）。第 13 轮
+#   只归一了 lat/lon，海拔/朝向/速度/卫星数 仍然原样透出到
+#   `extra_state_attributes`，卡片与用户模板拿到 str 时做数值比较会 TypeError
+#   （`"0" > 0` 在 Python 里也是 TypeError），脏值（"N/A"）更是把噪声直接
+#   摆到实体属性上。这里统一收口：认得出的转成数字，认不出的给 None（属性
+#   缺值），绝不把原始字符串丢出去。
+
+_TRUE_WORDS = frozenset({"true", "on", "yes", "open", "opened", "1"})
+_FALSE_WORDS = frozenset({"false", "off", "no", "closed", "close", "0", ""})
+
+
+def _as_float(val: object) -> float | None:
+    """把 GPS 数值字段归一成 float；认不出/非有限数返回 None。"""
+    if val is None or isinstance(val, bool):
+        return None
+    if isinstance(val, (int, float)):
+        try:
+            out = float(val)
+        except (ValueError, OverflowError):   # NaN / inf（float 构造本身不抛）
+            return None
+        return out if math.isfinite(out) else None
+    if isinstance(val, str):
+        text = val.strip()
+        if not text:
+            return None
+        try:
+            out = float(text)
+        except ValueError:
+            return None
+        return out if math.isfinite(out) else None
+    return None                      # list / dict 等异常形态
+
+
+def _as_int(val: object) -> int | None:
+    """同 `_as_float`，但截断成整数（卫星数这类计数字段）。"""
+    out = _as_float(val)
+    return None if out is None else int(out)
+
+
+def _as_flag(val: object) -> int | None:
+    """把有效性标志 `v` 归一成 0/1；认不出的返回 None。
+
+    ★ 第 16 轮同一个坑：旧写法 `if not loc.get("v")` 是「非空即真」——
+    JSON 里写成 `"v": "false"` 或 `"v": "0"` 都会被当成「定位有效」，
+    于是 GPS 已丢失（地下车库/隧道）时把上一处漂移坐标当真位置交出去。
+    这里只认布尔/数字/真值词，其余（含 None、中文串）→ None，调用方按
+    「无效」处理（fail-safe：宁可 unknown，也不报假位置）。
+    """
+    if isinstance(val, bool):
+        return 1 if val else 0
+    if isinstance(val, (int, float)):
+        if isinstance(val, float) and not math.isfinite(val):
+            return None
+        return 1 if val != 0 else 0
+    if isinstance(val, str):
+        low = val.strip().lower()
+        if low in _TRUE_WORDS:
+            return 1
+        if low in _FALSE_WORDS:
+            return 0
+        try:
+            num = float(low)
+        except ValueError:
+            return None
+        if not math.isfinite(num):
+            return None
+        return 1 if num != 0 else 0
+    return None
+
+
 async def async_setup_entry(
     hass: HomeAssistant,
     config_entry: ConfigEntry,
@@ -120,8 +192,11 @@ class LiCarTracker(CoordinatorEntity, TrackerEntity):
         except ValueError:
             return None
         # ① 有效性检查（主要防护）
-        if not loc.get("v") or loc.get("lat") is None or loc.get("lon") is None:
-            _LOGGER.debug("定位无效 (v=%s)", loc.get("v"))
+        #   ★ 2026-12-26（自检第 26 轮）：`v` 也要归一，不能用 `not loc.get("v")`
+        #     的「非空即真」判据 —— 字符串 "false"/"0" 都是真值。
+        valid = _as_flag(loc.get("v"))
+        if not valid or loc.get("lat") is None or loc.get("lon") is None:
+            _LOGGER.debug("定位无效 (v=%r)", loc.get("v"))
             self._invalid_count += 1
             return None
         # ② 坐标合法性与类型归一
@@ -152,6 +227,12 @@ class LiCarTracker(CoordinatorEntity, TrackerEntity):
             self._invalid_count += 1
             return None
         loc["lat"], loc["lon"] = lat, lon
+        # ②b 其余展示字段也归一成数字/布尔（同源未修 → 第 26 轮补齐）
+        loc["v"] = True
+        loc["alt"] = _as_float(loc.get("alt"))
+        loc["dir"] = _as_float(loc.get("dir"))
+        loc["spd"] = _as_float(loc.get("spd"))
+        loc["sat"] = _as_int(loc.get("sat"))
         # ③ 可选：漂移过滤
         if DRIFT_GUARD and self._last_ll:
             if _haversine_m(self._last_ll, (lat, lon)) > MAX_JUMP_M:

@@ -34,6 +34,11 @@ from typing import Any
 
 from .const import LOGGER_NAME
 
+try:                                  # HA 运行时
+    from .flag_values import coerce_flag_number, normalize_code
+except ImportError:                   # pragma: no cover - 单测按顶层模块加载
+    from flag_values import coerce_flag_number, normalize_code  # type: ignore
+
 _LOGGER = logging.getLogger(LOGGER_NAME)
 
 #: VSS 信号路径
@@ -106,12 +111,26 @@ class VehicleHpcm:
     # ---- 功能判断 ----
 
     def has(self, field: str) -> bool:
-        """★ 是否有该硬件（值为非 "0" / 非空字符串）。"""
+        """★ 是否有该硬件（值为「非 0」）。
+
+        ★ 2026-12-26（自检第 39 轮）：旧实现是 `str(v) not in ("", "0")` ——
+          Hpcm 里同一份 JSON 既有字符串 `"0"/"1"`、也有 JSON 数字（经过
+          `json.loads` 就是 int/float，`_platform_from_vss` 的 2026-12-23
+          注释已记录 `"6.0"` 这类小数形态）。此时 `str(0.0)` = `"0.0"`
+          **不等于** `"0"` ⇒ 该车被判定成「有这件硬件」。
+          后果与 2026-09-27 那次同类：无前备箱的车（`hc_frunk` = 0.0）
+          仍按 `has("hc_frunk")` 建出前备箱实体（永远 unknown）。
+          归一走 `flag_values.coerce_flag_number`；认不出的非数字值
+          （如 `"N/A"`）仍按旧口径「非空且非 "0" 即视为有」，行为不变。
+        """
         if not self.available:
             return False
         v = self._raw.get(field)
         if v is None:
             return False
+        n = coerce_flag_number(v)
+        if n is not None:
+            return n != 0
         return str(v) not in ("", "0")
 
     def value_of(self, feature_name: str) -> Any:
@@ -137,13 +156,20 @@ class VehicleHpcm:
 
     @property
     def hmi_platform(self) -> str:
-        """★ HMI 平台代号。
+        """★ HMI 平台代号（归一成十进制整数字符串；取不到 → "0"）。
 
         ★★ 关键：App 的 SS3/SS4 判定就是比较它！
             hmi_platform == "1"  → SS4（需要服务证书签名）
             其他                  → SS3（只需 IDaaS token）
+
+        ★ 2026-12-26（自检第 39 轮）：这里原先直接 `str(raw or "0")`，
+          `"1.0"` / `1.0`（JSON 数字转成字符串的小数形态，与 2026-12-23
+          在 `_platform_from_vss` 里补过的 `"6.0"` 同一来源）会被原样返回，
+          于是 8797 车（`"1.0"`）被当成非 8797：`is_ss4()` 报 SS3，
+          `frunk_is_closed()` 走「旧路径」映射 → 开着的箱盖显示「已关闭」。
+          归一与 `li_api._platform_from_vss` 共用 `flag_values.normalize_code`。
         """
-        return str(self._raw.get("hmi_platform") or "0")
+        return normalize_code(self._raw.get("hmi_platform")) or "0"
 
     def is_ss4(self) -> bool:
         """是否走 SS4 安全协议（= App 的 shouldUseSS4）。"""

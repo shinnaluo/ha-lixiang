@@ -182,7 +182,9 @@ class TestCarArt:
         assert '"/lixiang_car", str(_car_dir), True' in seg.replace("\n", " "), (
             f"车图静态路径未开启缓存头：{seg[:70]}")
         # 注册前必须先建目录（无条件注册）
-        j = s.find("_car_dir.mkdir(parents=True, exist_ok=True)")
+        # ★ 自检第 63 轮：mkdir 移进 executor 的 `_mk_car_dir`（`_d.mkdir(...)`），
+        #   不再以 `_car_dir.mkdir(...)` 字面出现 —— 断言改成「目录创建在前」。
+        j = s.find("mkdir(parents=True, exist_ok=True)")
         assert 0 < j < i, "未先创建车模图目录（会导致首次 404）"
         # 不得再有 is_dir() 门控
         assert "if _car_dir.is_dir():" not in s, "仍有 is_dir() 门控（首次会 404）"

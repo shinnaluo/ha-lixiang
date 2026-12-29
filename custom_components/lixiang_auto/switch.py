@@ -55,6 +55,7 @@ from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
 from .const import CONF_VIN, DOMAIN, LOGGER_NAME
+from .flag_values import coerce_flag_number
 from .gate import require_control
 from .entity_helper import route_id_of_vin
 from .device import build_device_info
@@ -62,6 +63,56 @@ from .li_api import (LiApiError, ensure_job_channel_supported,
                      job_channel_readonly_attrs)
 
 _LOGGER = logging.getLogger(LOGGER_NAME)
+
+
+def _flag_off_default(value: object) -> bool:
+    """开关类布尔信号的 1/0 归一；认不出按 False（= 关，与旧口径一致）.
+
+    ★ 自检第 36 轮：预约充电 / 电池保温原来各自写
+      `str(v).lower() in ("1", "true")`，把服务端偶发的小数形态（"1.0"）
+      与浮点（1.0）、带空白的 " 1 "、词形态 "on" 全读成「关」——
+      用户明明开着预约充电，HA 里显示关。归一统一走 `flag_values`
+      （与 binary_sensor / climate / 三个集成选项同一张表）。
+    """
+    return bool(coerce_flag_number(value))
+
+
+def _sentry_on(value: object) -> bool | None:
+    """哨兵状态 JSON → 开关；JSON 坏掉 / 码认不出 → None.
+
+    ★ 2026-12-26（自检第 45 轮）：原实现 `bool(int(o.get("sentinelSwitch", 0)))`
+      在 try 里 —— `{"sentinelSwitch": "1.0"}` 会 ValueError 被吞成 None，
+      哨兵开关实体显示 unknown（明明开着）。`bool(int(...))` 还有第二重
+      风险：`{"sentinelSwitch": 2}` 被读成「开」——沿用旧口径（非 0 即开）。
+    """
+    import json as _json
+
+    try:
+        obj = _json.loads(value) if isinstance(value, str) else value
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(obj, dict):
+        return None
+    n = coerce_flag_number(obj.get("sentinelSwitch", 0))
+    return None if n is None else n != 0
+
+
+def _parse_failed_flag(value: object) -> bool | None:
+    """数值解析失败时的兜底归一；认不出返回 None（unknown，不猜）.
+
+    ★ 自检第 37 轮：`is_on` 里三处 `except (TypeError, ValueError): bool(v)`
+      仍是「非空即真」—— "false" / "off" / "关闭" 都是**非空**字符串，
+      一律读成「开」。服务端一旦把开关状态回成词形态（`ac_defrost`
+      实测出现过 "false"，见第 32 轮 climate 的 `defrost` 属性），
+      空调除雪除冰/后视镜加热就会在 App 已关闭时依然亮着 —— 而且同一个
+      `ac_defrost` 信号在 `climate.py` 走的是 `flag_values.as_flag()`，
+      两处结论互相矛盾（climate 属性写 defrost=false，switch 却显示开）。
+      这里改走同一张归一表（true/on/yes→开，false/off/no→关），
+      认不出的形态（中文状态串、None）给 None，让实体显示 unknown，
+      而不是凭「非空」猜一个「开」。
+    """
+    n = coerce_flag_number(value)
+    return None if n is None else n != 0
 
 #: ★ 2026-09-28：走 JOB（LiNdn）通道的 switch control_type。
 #:   这两个开关的 cmdKey 都是 remote_charge_control → HTTP 必然 2009。
@@ -164,19 +215,8 @@ def _state_signal_present(coordinator, state_key: str | None) -> bool:
 
 
 SWITCHES = (
-    # ★ 2026-09-28 方向盘加热从 fan 平台迁回 switch（用户反馈「只有开关，没有三档」）
-    #
-    #   曾放在 fan 平台暴露 0-3 档 —— 那是错的，协议层无法下发档位：
-    #     · 本文件的 _AC_ONOFF_TYPES 白名单【本来】就含 strgWhlHeatSw
-    #       → _build_ac_ctrl_data 一律折成 "ON"/"OFF"，档位被静默丢弃
-    #     · 白名单来源：App 的 XVehicleJobHelper$Companion
-    #         .customVehicleACControl 的 listOf
-    #     · VSS 路径 WheelWarmStatus.WarmOnOff（OnOff 语义）
-    #     · 翻译表 WarmOnOff 仅 {0:关闭, 1:开启}
-    #   → 真正的能力就是【开/关】。详见 fan.py 中同段说明。
-    #
-    #   状态源：wheel_heat 信号（path Vehicle.Cabin.WheelWarmStatus.WarmOnOff）
-    #   门控：features["方向盘加热"]（= 能力表 strgWhlHeatSw 存在）
+    # Legacy steering-wheel command is binary. Vehicles with confirmed
+    # level support register the V2 selector instead.
     ("wheel_heat", "方向盘加热", "mdi:steering",
      "wheel_heat", "strgWhlHeatSw", "方向盘加热"),
 
@@ -341,6 +381,9 @@ async def async_setup_entry(
         return
     # 按车型功能过滤（features 由 __init__.py 探测; 缺失则全部创建）
     features = (hass.data[DOMAIN][config_entry.entry_id].get("features") or {})
+    from .wheel_heat import uses_wheel_heat_levels
+
+    wheel_heat_levels = uses_wheel_heat_levels(data)
     specs = [
         spec for spec in SWITCHES
         if len(spec) < 6 or features.get(spec[5], True)
@@ -350,6 +393,7 @@ async def async_setup_entry(
         #   才说明这台车真能电动折叠；手动镜的老车自然不出现该实体。
         #   （前排通风全系都有且无状态回读 → 不走这条）
         and _state_signal_present(coordinator, spec[3])
+        and (spec[0] != "wheel_heat" or not wheel_heat_levels)
     ]
     skipped = [spec[1] for spec in SWITCHES if spec not in specs]
     if skipped:
@@ -439,25 +483,21 @@ class LiCarSwitch(CoordinatorEntity, SwitchEntity):
             v = sig["value"]
             if self._control_type == "__SCHEDULED__":
                 # 预约充电开关：Switch 信号是 "0"/"1" 或 True/False
-                s2 = str(v).lower()
-                vss_val = s2 in ("1", "true")
+                # ★ 第 36 轮：改走 `flag_values` 归一（"1.0" / 1.0 / " 1 " / "on"
+                #   旧写法全读成「关」，见 `_flag_off_default`）。
+                vss_val = _flag_off_default(v)
             elif self._control_type == "__CHARGING__":
                 try:
                     vss_val = int(float(v)) == 3      # 3 = 充电中
                 except (TypeError, ValueError):
                     vss_val = None
             elif self._control_type == "__INSULATION__":
-                # ★ 电池保温：值是 "0"/"1" 或 True/False
-                s2 = str(v).lower()
-                vss_val = s2 in ("1", "true")
+                # ★ 电池保温：值是 "0"/"1" 或 True/False（第 36 轮同上收口）
+                vss_val = _flag_off_default(v)
             elif self._control_type == "__SENTRY__":
                 # ★ 哨兵状态是 JSON：{"sentinelSwitch": 0/1}
-                import json as _json
-                try:
-                    o = _json.loads(v) if isinstance(v, str) else v
-                    vss_val = bool(int(o.get("sentinelSwitch", 0)))
-                except (ValueError, TypeError, AttributeError):
-                    vss_val = None
+                #   第 45 轮：`bool(int(...))` 收口到 `_sentry_on()`（"1.0" 不再 unknown）
+                vss_val = _sentry_on(v)
             elif self._control_type == "__CP_CTRL__":
                 # ★ 充电口盖：Semantics.CHARGE_LID（-1=无效 unknown，0=关，非0=开）
                 try:
@@ -478,7 +518,8 @@ class LiCarSwitch(CoordinatorEntity, SwitchEntity):
                     try:
                         return int(float(vv)) == 1      # 1 = 收起
                     except (TypeError, ValueError):
-                        return bool(vv)
+                        # ★ 第 37 轮：字形态方向歧义（写侧 "OFF"=收起）→ 不猜
+                        return None
 
                 _l2, _r2 = _fold("mirror_left"), _fold("mirror_right")  # True = 收起
 
@@ -509,7 +550,9 @@ class LiCarSwitch(CoordinatorEntity, SwitchEntity):
                     try:
                         return int(float(vv)) != 0
                     except (TypeError, ValueError):
-                        return bool(vv)
+                        # ★ 第 37 轮：加热是单向语义（非 0 = 加热中），
+                        #   字形态可以安全地交给归一表（"false"/"off" → 关）。
+                        return _parse_failed_flag(vv)
 
                 _l, _r = _nz("mirror_heat_left"), _nz("mirror_heat_right")
                 vss_val = (
@@ -520,7 +563,9 @@ class LiCarSwitch(CoordinatorEntity, SwitchEntity):
                 try:
                     vss_val = int(float(v)) != 0
                 except (TypeError, ValueError):
-                    vss_val = bool(v)
+                    # ★ 第 37 轮：`bool(v)` 把 "false"/"off" 读成「开」
+                    #   （空调除雪除冰就踩这个坑，同一信号在 climate 里是关）。
+                    vss_val = _parse_failed_flag(v)
 
         # ★ 2026-09-24 修复（用户反馈座椅档位切换后显示"关闭"）：
         #   原逻辑 VSS 优先，但 VSS 上报有延迟 →

@@ -44,6 +44,14 @@ import os
 import time
 from typing import Any
 
+# 兼容两种导入方式（便于单测，与 vehicle_role.py 一致）：
+#   · HA 运行时：相对导入（包内）
+#   · pytest：绝对导入（conftest 已把集成目录加入 sys.path）
+try:
+    from .flag_values import timestamp_seconds
+except ImportError:  # pragma: no cover - 单测路径
+    from flag_values import timestamp_seconds  # type: ignore[no-redef]
+
 _LOGGER = logging.getLogger(__name__)
 
 #: 落盘文件名（放在 HA 配置目录下，与 ability 缓存同级）
@@ -175,9 +183,15 @@ def save(config_dir: str, data: dict[str, Any]) -> bool:
 
 
 def is_stale(data: dict[str, Any], max_days: int = MAX_AGE_DAYS) -> bool:
-    """是否该刷新（无时间戳按陈旧处理 → 宁可多拉一次）。"""
-    ts = data.get("saved_at")
-    if not isinstance(ts, (int, float)):
+    """是否该刷新（时间戳不可信 / 缺失按陈旧处理 → 宁可多拉一次）。
+
+    ★ 自检第 54 轮：`saved_at` 一律先过 `timestamp_seconds()` 归一。
+      原来的 `isinstance(ts, (int, float))` 认 NaN（JSON 字面量），而
+      `time.time() - nan` 恒为 False ⇒ 坏缓存**永不刷新**；毫秒形态 / 未来时间戳
+      同样差值恒负。归一后这些一律返回 None → 当陈旧处理。
+    """
+    ts = timestamp_seconds(data.get("saved_at"))
+    if ts is None:
         return True
     return (time.time() - ts) > max_days * 86400
 
@@ -189,8 +203,9 @@ def describe(data: dict[str, Any] | None) -> str:
     c, a = count_items(data)
     groups_c = len(data.get("conditions") or [])
     groups_a = len(data.get("actions") or [])
-    ts = data.get("saved_at")
+    ts = timestamp_seconds(data.get("saved_at"))
     when = ""
-    if isinstance(ts, (int, float)):
+    if ts is not None:
+        # 归一后已在合理区间内，localtime 不会抛 range 错误
         when = time.strftime("%Y-%m-%d", time.localtime(ts))
     return f"{groups_c} 分类/{c} 条件 · {groups_a} 分类/{a} 动作 · 拉取于 {when or '未知'}"

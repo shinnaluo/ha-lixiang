@@ -23,6 +23,7 @@ import hashlib
 import hmac
 import json
 import logging
+import re
 import time
 import urllib.error
 import urllib.parse
@@ -42,6 +43,7 @@ from .const import (
     IDENTITY_SOURCE_DERIVED,
     IDENTITY_SOURCE_MANUAL,
 )
+from .entity_helper import control_enabled
 from .policy import (
     POLICY_COMMAND,
     POLICY_RESULT,
@@ -218,7 +220,7 @@ def _parse_sentinel_events(r: dict, limit: int = 20) -> dict:
     ★ videoList 在响应里是 JSON 字符串，需二次解析（规格关键点）。
     模块级纯函数，便于单测。
     """
-    if r.get("code") not in (0, None):
+    if not response_code_ok(r.get("code")):
         return {"error": f"code={r.get('code')} msg={r.get('msg')}"[:200]}
     raw_events = r.get("data")
     if isinstance(raw_events, dict):        # 容错：有的版本包一层
@@ -263,6 +265,81 @@ RVC_FAILURE_CODE = "7"
 #: send-command 的结果轮询上限（配置表 expireAt=30s）
 RVC_POLL_TIMEOUT = 30.0
 RVC_POLL_INTERVAL = 1.0
+
+#: 视为「命令成功」的 resultCode 集合（空串 = 服务端没给错误码）。
+#:  ★ 2026-12-27（自检第 58 轮）：原来这三处判定各写一份字面白名单 ——
+#    同步路径 `("", RVC_SUCCESS_CODE, "0", "200")`、轮询失败分支
+#    `("", "0", RVC_SUCCESS_CODE)`（漏了 "200"）、成功分支 `== RVC_SUCCESS_CODE`。
+#    服务端同族接口已实证会回 `0.0` / `5.0` 这类浮点形态（第 56 轮 LiMesh 回执码
+#    `code` 就是 `0.0`），而字符串比较下 `"5.0"` 既不在成功码集合、也不等于
+#    RVC_SUCCESS_CODE —— 「没有 operationId 的同步结果」这条路径会把**成功**
+#    的命令判成明确失败抛给用户（命令其实已经执行，用户还会重按一次）。
+RVC_OK_CODES: tuple[str, ...] = ("", "0", "200", RVC_SUCCESS_CODE)
+
+#: `-?\d+.0+` 形态（如 `5.000`）：整数部分 + 小数部分全零 —— 只归一，不扩语义
+_RVC_ALL_ZERO_FRACTION = re.compile(r"^(-?\d+)\.0+$")
+
+
+def _rvc_code(value: object) -> str:
+    """把 `resultCode` 归一成十进制整数字符串；认不出的形态保留原串（绝不猜成成功）。
+
+    接受的形态：`5` / `5.0` / `"5"` / `" 5 "` / `5.000`（小数部分全零）→ `"5"`；
+    `None` / `""` → `""`；`"SUCCESS"` / `"N/A"` / `true` 之类 → 原样（trip）返回，
+    由调用方按「非成功码」处理。
+    """
+    if value is None:
+        return ""
+    if isinstance(value, bool):
+        # JSON true/false 不是码，别让 `True` 冒充 "1"
+        return str(value).lower()
+    from .flag_values import normalize_code
+
+    num = normalize_code(value)
+    if num:
+        return num
+    text = str(value).strip()
+    # `.000` 形态：normalize_code 只去一个 `.0`，这里补「小数部分全零」
+    m = _RVC_ALL_ZERO_FRACTION.match(text)
+    if m:
+        return m.group(1)
+    return text
+
+
+def _rvc_code_is_ok(value: object) -> bool:
+    """`resultCode` 是否属于成功码（唯一的判定入口，供同步 / 轮询两处共用）。"""
+    return _rvc_code(value) in RVC_OK_CODES
+
+
+#: HTTP 响应**顶层** `code` 的成功码（业务码，不是 HTTP 状态码）。
+#:  ★ 2026-12-27（自检第 59 轮）：这类判定全库散成三种写法 ——
+#    `not in (None, 0)`（约 8 处）、`== 0`（4 处）、`in (0, "0")`（1 处），
+#    且都拿原始值比较。同族服务端已实证会回 `"0"`（`_ensure_task_ok` 的
+#    `in (0, "0")` 就是为它写的）与 `0.0` 浮点（第 56 轮 LiMesh 回执码、第 58 轮
+#    resultCode 都是）；这两种形态下 `code == 0` 恒 False ⇒ 行程 / 充电 /
+#    驻车照片服务把成功当失败（返回裸 envelope 或 code=0 错误串）、充电统计
+#    聚合把每种类型判失败（「全部充电类型均失败(4/4)」→ 本月用电量 0）、任务
+#    字典接口（code != 0）永远拉不到、`code == 100105` 的主 Bearer 重登重试
+#    也不触发。
+HTTP_OK_CODES: tuple[str, ...] = ("0",)
+
+
+def response_code_ok(value: object, *, allow_missing: bool = True) -> bool:
+    """HTTP 响应顶层 `code` 是否表示成功（唯一的成功判定入口）。
+
+    形态规则与 `_rvc_code` 同一套：`0` / `0.0` / `"0"` / `" 0 "` / `0.00` → 成功；
+    `"N/A"` / `"SUCCESS"` / `true` / `""` / 非零业务码（100105、200…）→ 失败。
+    `allow_missing=True`（默认）表示「响应里没有 code 字段」按成功处理 ——
+    老接口有的直接回 `data` 不带 code；要求 code 必须存在的调用点（任务大师
+    保存 / 任务字典）显式传 `False`，别把「缺字段」也当成功。
+    """
+    if value is None:
+        return bool(allow_missing)
+    return _rvc_code(value) in HTTP_OK_CODES
+
+
+def is_response_code(value: object, expected: int | str) -> bool:
+    """`code` 是否等于某个业务码（形态归一后比较，供 100105 重登重试用）。"""
+    return _rvc_code(value) == _rvc_code(expected)
 
 #: 充电上限的取值范围 —— App 的滑块是 80~100（步进 1）。
 #  ★ 2026-10-12：从 number.py 搬到这里，供 li_api.set_charge_threshold 复用；
@@ -449,7 +526,9 @@ def build_task_payload(
 
 def _ensure_task_ok(op: str, resp) -> None:
     """任务大师接口成功判定（抓包响应: {"message":"SUCCESS","code":0,"success":true}）。"""
-    if isinstance(resp, dict) and (resp.get("code") in (0, "0") or resp.get("success")):
+    if isinstance(resp, dict) and (
+            response_code_ok(resp.get("code"), allow_missing=False)
+            or resp.get("success")):
         return
     raise LiApiError(f"任务大师{op}失败: {str(resp)[:200]}")
 
@@ -1179,7 +1258,11 @@ class LiApiClient:
 
         ★ 2026-12-23：容错 `"6.0"` / `6` / `" 6 "` 等写法（统一成十进制整数字符串），
           也能正确忽略 `None` / `""` / 非数字。
+        ★ 2026-12-26（自检第 39 轮）：这段归一原先只写在这里，`VehicleHpcm.hmi_platform`
+          与 `frunk_polarity.frunk_is_closed` 各自再判一遍 → 同一份 Hpcm 三种结果。
+          现在统一走 `flag_values.normalize_code`（唯一实现）。
         """
+        from .flag_values import normalize_code
         from .vehicle_hpcm import parse_hpcm_value
 
         for k in ("hu_diag", "Vehicle.HU.Diag.Hpcm", "/Vehicle.HU.Diag.Hpcm", "hpcm"):
@@ -1191,12 +1274,9 @@ class LiApiClient:
             platform = hpcm.get("hmi_platform")
             if platform is None:
                 continue
-            text = str(platform).strip()
-            # "6.0"（JSON 数字被转成字符串）→ "6"；"1e0" 之类不认（保守）
-            if text.endswith(".0") and text[:-2].isdigit():
-                text = text[:-2]
-            if text.isdigit():
-                return text
+            code = normalize_code(platform)
+            if code:
+                return code
         return ""
 
     def mesh_all_commands(self) -> bool:
@@ -1815,7 +1895,7 @@ class LiApiClient:
             code = r.get("code")
             data = r.get("data")
             return {
-                "ok": code == 0,
+                "ok": response_code_ok(code, allow_missing=False),
                 "code": code,
                 "message": r.get("message") or r.get("msg"),
                 "data_type": type(data).__name__,
@@ -1907,7 +1987,7 @@ class LiApiClient:
         """各月里程汇总 → GET /ssp-travel-x-service/v1-0/travel/months/{vin}"""
         path = f"/ssp-travel-x-service/v1-0/travel/months/{self._vin}"
         r = self._signed_call_travel("GET", path, "", self._travel_bearer())
-        if r.get("code") == 100105:
+        if is_response_code(r.get("code"), 100105):
             r = self._signed_call_travel("GET", path, "", self._travel_bearer(True))
         return r
 
@@ -1916,7 +1996,7 @@ class LiApiClient:
         path = (f"/ssp-travel-x-service/v1-0/travel/monthly/{year}/{month}"
                 f"/{self._vin}")
         r = self._signed_call_travel("GET", path, "", self._travel_bearer())
-        if r.get("code") == 100105:
+        if is_response_code(r.get("code"), 100105):
             r = self._signed_call_travel("GET", path, "", self._travel_bearer(True))
         return r
 
@@ -1925,7 +2005,7 @@ class LiApiClient:
         path = (f"/ssp-travel-x-service/v1-0/travel/daily/aggregate/{self._vin}"
                 f"?startDate={start_date}&endDate={end_date}")
         r = self._signed_call_travel("GET", path, "", self._travel_bearer())
-        if r.get("code") == 100105:
+        if is_response_code(r.get("code"), 100105):
             r = self._signed_call_travel("GET", path, "", self._travel_bearer(True))
         return r
 
@@ -1938,7 +2018,7 @@ class LiApiClient:
         """
         path = f"/ssp-travel-x-service/v1-0/travel/all/aggregate/{self._vin}"
         r = self._signed_call_travel("GET", path, "", self._travel_bearer())
-        if r.get("code") == 100105:
+        if is_response_code(r.get("code"), 100105):
             r = self._signed_call_travel("GET", path, "", self._travel_bearer(True))
         return r
 
@@ -2060,11 +2140,11 @@ class LiApiClient:
         path = f"{EP_SENTINEL_VIDEOS}{urllib.parse.quote(self._vin or '', safe='')}"
         try:
             r = self._signed_call_travel("GET", path, "", self._travel_bearer())
-            if r.get("code") == 100105:
+            if is_response_code(r.get("code"), 100105):
                 r = self._signed_call_travel("GET", path, "", self._travel_bearer(True))
         except Exception as e:  # noqa: BLE001
             return {"error": f"{type(e).__name__}: {e}"[:200]}
-        if r.get("code") not in (0, None):
+        if not response_code_ok(r.get("code")):
             return {"error": f"code={r.get('code')} msg={r.get('msg')}"[:200]}
         raw_events = r.get("data")
         if isinstance(raw_events, dict):        # 容错：有的版本包一层
@@ -2107,7 +2187,7 @@ class LiApiClient:
                 f"?fileKeys={urllib.parse.quote(keys, safe='')}&identify=vehicle")
         try:
             r = self._signed_call_travel("GET", path, "", self._travel_bearer())
-            if r.get("code") == 100105:
+            if is_response_code(r.get("code"), 100105):
                 r = self._signed_call_travel("GET", path, "", self._travel_bearer(True))
             _LOGGER.debug("svm urls: keys=%d code=%s body=%s",
                          len(file_keys), r.get("code"),
@@ -2166,7 +2246,7 @@ class LiApiClient:
             except Exception:  # noqa: BLE001
                 failed += 1
                 continue
-            if r.get("code") not in (None, 0):
+            if not response_code_ok(r.get("code")):
                 failed += 1
                 continue
             for x in (r.get("data") or []):
@@ -2195,7 +2275,7 @@ class LiApiClient:
             r = self.get_travel_monthly(now.year, now.month)
         except Exception:  # noqa: BLE001
             return None
-        if r.get("code") not in (None, 0):
+        if not response_code_ok(r.get("code")):
             return None
         d = r.get("data") or {}
 
@@ -2269,7 +2349,7 @@ class LiApiClient:
                 r = self.get_charge_monthly_stats(ct)
             except Exception:  # noqa: BLE001
                 continue
-            if r.get("code") not in (None, 0):
+            if not response_code_ok(r.get("code")):
                 continue
             for x in (r.get("data") or []):
                 if x.get("year") == now.year and x.get("month") == now.month:
@@ -2307,7 +2387,7 @@ class LiApiClient:
                 _LOGGER.debug("充电累计量 ct=%s code=%s msg=%s data_len=%s",
                                 ct, r.get("code"), r.get("message") or r.get("msg"),
                                 len(r.get("data") or []))
-                if r.get("code") not in (None, 0):
+                if not response_code_ok(r.get("code")):
                     continue
                 for x in (r.get("data") or []):
                     v = x.get("chargingCapacity")
@@ -2332,7 +2412,7 @@ class LiApiClient:
         path = ("/bsp-vcp-message/v1/app/vehicle/chargeRecords/monthlyStatistics"
                 f"?vin={self._vin}&chargingType={charging_type}")
         r = self._signed_call_travel("GET", path, "", self._travel_bearer())
-        if r.get("code") == 100105:
+        if is_response_code(r.get("code"), 100105):
             _LOGGER.info("充电统计 100105（主 Bearer 过期）→ 重新登录后重试")
             r = self._signed_call_travel("GET", path, "",
                                          self._travel_bearer(force_login=True))
@@ -2378,7 +2458,7 @@ class LiApiClient:
                 _LOGGER.debug("充电统计 type=%s 失败: %s", ct, err)
                 failed += 1
                 continue
-            if r.get("code") not in (None, 0):
+            if not response_code_ok(r.get("code")):
                 failed += 1
                 continue
             for x in (r.get("data") or []):
@@ -2401,15 +2481,41 @@ class LiApiClient:
             x["chargingCapacity"] = round(x["chargingCapacity"], 2)
         return {"code": 0, "data": out}
 
-    def get_vss_state(self, paths: list[str]) -> dict:
+    def get_vss_state(
+        self,
+        paths: list[str],
+        template_vars: dict[str, str] | None = None,
+    ) -> dict:
         """读取实时 VSS 信号. 返回 {path: {"value":..,"ts":..}}; 未返回的路径不含在内.
 
-        ★ 关键: 服务端对【任一无效 path】返回 400 (invalid_path), 会导致整批失败.
-        因此采用: 分批 + 失败降级(逐个重试) + 失败批次二次拆分.
+        ★ 关键:
+          1. 服务端对【任一无效 path】返回 400 (invalid_path), 会导致整批失败.
+             因此采用: 分批 + 失败降级(逐个重试) + 失败批次二次拆分.
+          2. 带 `{{Var}}` 占位符的模板路径（如 `Vehicle.{{AccountId}}.CarSettings.Preference.CLTCWLTC`）
+             不能放入 `paths`（服务端会返回 400「不能包含模版 path」），必须经由
+             `templatePaths: [{"templatePath": ..., "keyVars": {...}}]` 发送，
+             响应结果在 `templateItems` 中返回。
         """
         tok = self._get_scoped("vss", SCOPE_VSS, AUD_VSS)
         out: dict = {}
         B = 50
+        tv = template_vars or {}
+
+        plain_paths = [p for p in paths if "{{" not in p]
+        tpl_entries: list[dict] = []
+        for tp in paths:
+            if "{{" not in tp:
+                continue
+            var_names = re.findall(r"\{\{(\w+)\}\}", tp)
+            if not var_names:
+                continue
+            key_vars = {
+                name: str(tv[name]).strip()
+                for name in var_names
+                if tv.get(name) not in (None, "")
+            }
+            if len(key_vars) == len(var_names):
+                tpl_entries.append({"templatePath": tp, "keyVars": key_vars})
 
         def _one_batch(batch: list[str]) -> bool:
             """返回 True 表示成功(无 400)."""
@@ -2430,6 +2536,26 @@ class LiApiClient:
                 dp = it.get("dp") or {}
                 out[it["path"]] = {"value": dp.get("value"),
                                    "ts": (dp.get("tsFormat") or "")[:19]}
+            return True
+
+        def _one_tpl_batch(batch: list[dict]) -> bool:
+            """拉取一批模板路径（templatePaths → templateItems）."""
+            body = json.dumps({"vin": self._vin, "templatePaths": batch})
+            try:
+                resp = self._signed_call(
+                    "POST", "/ssp-cloud-vss-service/mobile/vss/get-batch", body, tok)
+            except LiApiError as err:
+                if "400" in str(err) or "invalid_path" in str(err):
+                    return False
+                if is_token_expired(err):
+                    raise _TokenExpired(str(err)) from err
+                raise
+            for it in resp.get("templateItems") or []:
+                dp = it.get("dp") or {}
+                tpath = it.get("templatePath") or it.get("path")
+                if tpath:
+                    out[tpath] = {"value": dp.get("value"),
+                                  "ts": (dp.get("tsFormat") or "")[:19]}
             return True
 
         def _fetch(batch: list[str], depth: int = 0) -> None:
@@ -2466,11 +2592,34 @@ class LiApiClient:
             _fetch(batch[mid:], depth + 1)
             return
 
-        for i in range(0, len(paths), B):
-            _fetch(paths[i:i + B])
+        def _fetch_tpl(batch: list[dict], depth: int = 0) -> None:
+            if not batch:
+                return
+            if _one_tpl_batch(batch):
+                return
+            if len(batch) == 1:
+                _LOGGER.debug("VSS templatePath 无效, 跳过: %s",
+                              batch[0].get("templatePath"))
+                return
+            if depth >= 4:
+                for one in batch:
+                    _one_tpl_batch([one])
+                return
+            mid = len(batch) // 2
+            _fetch_tpl(batch[:mid], depth + 1)
+            _fetch_tpl(batch[mid:], depth + 1)
+
+        for i in range(0, len(plain_paths), B):
+            _fetch(plain_paths[i:i + B])
+        for i in range(0, len(tpl_entries), B):
+            _fetch_tpl(tpl_entries[i:i + B])
         return out
 
-    def poll(self, paths: list[str]) -> dict:
+    def poll(
+        self,
+        paths: list[str],
+        template_vars: dict[str, str] | None = None,
+    ) -> dict:
         """coordinator 周期调用: 返回 {"vss": {path: value}, "polled_at": ...}.
 
         ★ 401 自动重试 (2026-09-23): VSS token 缓存可能因服务端提前失效而 401，
@@ -2478,7 +2627,7 @@ class LiApiClient:
         """
         # ★ 2026-09-23：重试逻辑收敛到 policy.run_with_retry（原先手写 try/except）
         state = run_with_retry(
-            lambda: self.get_vss_state(paths),
+            lambda: self.get_vss_state(paths, template_vars=template_vars),
             on_token_expired=self.invalidate_tokens,
             policy=POLICY_VSS,
         )
@@ -2673,8 +2822,13 @@ class LiApiClient:
 
         def check():
             self._guard.assert_current(ticket)
+            # ★ 2026-12-26（自检第 34 轮）：这里原来直接
+            #   `not self._mesh_entry.options.get("enable_control", True)`
+            #   —— `not "false"` / `not "0"` 为 False，字符串形态的「关」
+            #   照样把命令从 LiMesh 真发出去（门禁失效的上游旁路）。
+            #   统一走 entity_helper.control_enabled（flag_values 归一）。
             if (self._mesh_closed or not self.mesh_enabled
-                    or not self._mesh_entry.options.get("enable_control", True)
+                    or not control_enabled(self._mesh_entry)
                     or self._mesh_entry.options != options
                     or self._mesh.vin != self._vin):
                 raise ControlError("车控配置已变更或禁用，未发送")
@@ -2736,6 +2890,11 @@ class LiApiClient:
         op_id = _first_of(resp, "operationId", "taskId", "opId", "id", "txId")
         out = {
             "ok": False,
+            # ★ 2026-12-26（自检第 19 轮）：`definitive` = 服务端是否给出了**明确**
+            #   结果。False 只出现在「轮询超时、始终没拿到终态」——那种情况命令
+            #   可能已经生效（与 X 系 cmd/send 的 2026-09-23 结论一致），不能报失败，
+            #   否则用户会重复点击。
+            "definitive": False,
             "operationId": str(op_id) if op_id is not None else "",
             "resultCode": _first_of(resp, "resultCode", "code"),
             "msg": _as_text(_first_of(resp, "msg", "message", "resultMsg")),
@@ -2743,11 +2902,15 @@ class LiApiClient:
         }
         if op_id is None:
             # 有些实现直接同步返回结果码
-            code = str(out["resultCode"]) if out["resultCode"] is not None else ""
-            out["ok"] = code in ("", RVC_SUCCESS_CODE, "0", "200")
+            # ★ 2026-12-27（自检第 58 轮）：走 `_rvc_code_is_ok` 归一（`5.0`/`" 5 "`
+            #   这类形态原来会被判成失败）；resultCode 本身保留原始值供诊断。
+            out["ok"] = _rvc_code_is_ok(out["resultCode"])
+            out["resultCode"] = _rvc_code(out["resultCode"])
+            out["definitive"] = True
             return out
         if not poll:
             out["ok"] = True
+            out["definitive"] = True
             return out
 
         deadline = time.time() + timeout
@@ -2761,14 +2924,18 @@ class LiApiClient:
             except LiApiError as err:
                 out["msg"] = str(err)
                 continue
-            code = str(_first_of(r, "resultCode", "code") or "")
-            if code and code not in ("", "0", RVC_SUCCESS_CODE):
+            code = _rvc_code(_first_of(r, "resultCode", "code"))
+            # 失败分支与同步路径共用同一个成功码集合（原来这里漏了 "200"）
+            if code and not _rvc_code_is_ok(code):
                 out.update(ok=False, resultCode=code,
                            msg=_as_text(_first_of(r, "msg", "message")), raw=r)
+                out["definitive"] = True
                 return out
             state = str(_first_of(r, "state", "status", "pushState") or "")
+            # code 已归一，`5.0` 在这里等于 RVC_SUCCESS_CODE
             if code == RVC_SUCCESS_CODE or state in ("5", "success", "done"):
                 out.update(ok=True, resultCode=code or RVC_SUCCESS_CODE, raw=r)
+                out["definitive"] = True
                 return out
         if not out["msg"]:
             out["msg"] = f"轮询 {timeout:.0f}s 未拿到结果"
@@ -2782,8 +2949,8 @@ class LiApiClient:
         """
         payload = json.dumps(body, separators=(",", ":"), ensure_ascii=False)
         resp = self._signed_call("POST", path, payload, self._get_mesh_token())
-        code = str(_first_of(resp, "resultCode", "code") or "")
-        ok = code in ("", "0", RVC_SUCCESS_CODE, "200")
+        code = _rvc_code(_first_of(resp, "resultCode", "code"))
+        ok = _rvc_code_is_ok(code)
         return {
             "ok": ok, "resultCode": code,
             "msg": str(_first_of(resp, "msg", "message") or ""),
@@ -3090,7 +3257,15 @@ class LiApiClient:
         "remoteVehSearch": "remote_veh_search",                   # 寻车 / 车辆位置
         "remoteVehACSmartControl": "remote_ac_ctrl_new",          # 空调（含座椅/方向盘）
         "remote_charge_control": "remote_charging_start",         # 开始充电（停止用 _stop）
-        "remoteVehAuth": "remote_veh_search",                     # 授权驾驶：无专属键，复用寻车
+        # ★★ 2026-12-26（自检第 23 轮）：授权驾驶 **不能** 复用寻车。
+        #   X 系 button.py 里「授权驾驶」的 cmdKey 就是 remoteVehAuth，
+        #   其 App 实现类是 XHttpRemoteStartControl（= 远程启动 / 授权驾驶）。
+        #   M 系有专属键：m01_control.OFFICIAL_COMMAND_KEY_MAP 的
+        #   LXVehicleControlTypeRemoteStart → remote_engine_start，
+        #   且它在官方 13 键 _M01_CMDKEYS 之内（remoteVehAuth 反而不在）。
+        #   此前折成 remote_veh_search ⇒ 点「授权驾驶」理想ONE 只会鸣笛寻车、
+        #   根本不会上电启动，而 remote_engine_start 从未被任何平台使用。
+        "remoteVehAuth": "remote_engine_start",                   # 授权驾驶 / 远程启动
         "remoteVehFrgControl": "remote_ac_ctrl_new",              # 冰箱/除霜等 → 走空调通道
         "remoteVehSvm": "remote_veh_search",                      # 哨兵/闪灯 → 复用寻车
         "remoteVehACFirstControl": "remote_ac_ctrl_new",          # 一键空调
@@ -3101,13 +3276,10 @@ class LiApiClient:
 
     #: M 系「反向动作」键 —— 开↔关、成对出现。
     #: ★ 来自官方能力表：每个开/关/停都是**独立的 cmdKey** ✓
-    _M01_CMDKEY_INVERSE: dict[str, str] = {
-        "remote_central_lock_lock": "remote_central_lock_unlock",
-        "remote_window_open": "remote_window_close",
-        "remote_plg_open": "remote_plg_close",
-        "remote_charging_start": "remote_charging_stop",
-        "remote_engine_start": "remote_veh_stop_m01",
-    }
+    #: ★ 2026-12-26（自检第 22 轮）：成对表已迁到 `m01_direction.DIRECTIONAL_ROUTES`
+    #:   并**真正接上了下发路径**（此前这张 `_M01_CMDKEY_INVERSE` 定义了却
+    #:   没有任何代码使用，于是「解锁/关窗/关尾门」在 M 系上一律被折成开方向）。
+    #:   保留本行仅作指路，不要在这里再写一份（两份必然漂移）。
 
     #: M 系里【需要 cmdData】的 cmdKey（其余一律传空 —— 靠独立 cmdKey 区分动作）
     #:   ★ 依据：a0.smali 的 a0.d() 只给 remote_ac_ctrl_new 建 HashMap，
@@ -3138,6 +3310,41 @@ class LiApiClient:
         "remote_window_close",
         "remote_window_open",
     )
+
+    #: ★ 2026-12-26（自检第 24 轮）：M 系【空调家族的另外 5 类键】——
+    #:   `m01_control` 的 translate() 会把 X 系的
+    #:   `{acCtrlType, acCtrlValue, acCtrlTemp}` 改写成这些独立 cmdKey
+    #:   （来源 a0.smali 的 a()~k() 逐方法反汇编，见 m01_control 模块头注释）。
+    #:   它们不在官方「70 条能力表」的 13 个命名键里，但确属 M 系真键 ⇒
+    #:   校验「键是否存在于 M 系」时必须一起算进来，否则会误拦空调。
+    _M01_AC_FAMILY_KEYS: tuple[str, ...] = (
+        "remote_ac_ctrl_new",
+        "remote_ac_temp_adjust",
+        "remote_ai_temp_ctrl_ex_on",
+        "remote_ai_temp_ctrl_off",
+        "remote_fl_seat_heat_adjust",
+        "remote_fr_seat_heat_adjust",
+        "remote_rl_seat_heat_adjust",
+        "remote_rr_seat_heat_adjust",
+        "remote_sw_heat_on",
+        "remote_sw_heat_off",
+    )
+
+    #: M 系数字型 commandKey（官方 commandKeyMap 的 "50.0"/"55.0"/… 一族）。
+    #: 只有 "55.0"（哨兵）已接上；其余仍缺 cmdData 实证，属「未启用」。
+    _M01_NUMERIC_KEYS: tuple[str, ...] = (
+        "50.0", "55.0", "60.0", "100.0", "101.0", "102.0", "103.0", "104.0",
+    )
+
+    #: 下发前本地拦截用的报错文案（按 X 系原键名给中文动作名）
+    _M01_KEY_LABELS: dict[str, str] = {
+        "mobileVehSvm": "远程拍照",
+        "sentinelModeSetting": "哨兵模式",
+        "remoteVehFrgControl": "冰箱/除霜",
+        "rmCtrl": "后视镜折叠",
+        "cpCtrl": "充电口盖",
+        "ssCtrl": "座椅/方向盘",
+    }
 
     def _use_send_command_channel(self) -> bool:
         """本车是否应走 send-command（M 系专用通道）而非 cmd/send。
@@ -3217,6 +3424,17 @@ class LiApiClient:
         except (TypeError, ValueError):
             return None
 
+    def _m01_known_keys(self) -> frozenset[str]:
+        """M 系真实存在的 cmdKey 全集（命名键 + 空调家族 + 数字键一族）。
+
+        ★ 自检第 24 轮：用于下发前的本地拦截 —— 不在这三者里的键，
+          M 系服务端一定不认（官方能力表/反汇编里都查不到），
+          不必再发出去赌一个含糊的错误码。
+        """
+        return (frozenset(self._M01_CMDKEYS)
+                | frozenset(self._M01_AC_FAMILY_KEYS)
+                | frozenset(self._M01_NUMERIC_KEYS))
+
     def _send_command_via_rvc(self, command_key: str,
                               command_data: dict | None,
                               *, poll: bool, timeout: float) -> dict:
@@ -3226,6 +3444,23 @@ class LiApiClient:
         ★ 只用 MESH token —— 不需要 VAT（官方 subTokenData 已证实）。
         """
         key = self._M01_CMDKEY_MAP.get(command_key, command_key)
+
+        # ★★ 2026-12-26（自检第 22 轮）：**开/关成对动作必须先判方向**。
+        #   M 系把「开」和「关」拆成两个独立 cmdKey（且不带 cmdData），
+        #   而各平台传的是 X 系那套「同一个键 + 位置值」（lockSw 0/1、
+        #   车窗位置 99/0、plgPosi 100/0、滑门 100/0）。若只做键名映射，
+        #   `remoteVehLockControl` 会恒被折成 remote_central_lock_lock ⇒
+        #   点「解锁」实际落锁、关窗变开窗、关尾门变开尾门。
+        #   方向判据见 m01_direction（lockSw "1"=解锁、位置 0=关）。
+        try:
+            from .m01_direction import resolve_key as _m01_direction
+
+            _direction = _m01_direction(command_key, command_data)
+        except Exception as err:  # noqa: BLE001
+            _LOGGER.debug("M 系方向判定失败（按原键名下发）: %s", err)
+            _direction = None
+        if _direction:
+            key = _direction
 
         # ★★ 2026-10-19（a0.smali 实证）：M 系的 cmdData 规则与 X 系【不同】
         #   官方构造（BaseAppWidget 里锁车/车窗/后备箱的下发路径）：
@@ -3259,10 +3494,52 @@ class LiApiClient:
                 _tr = None
             if _tr is not None:
                 key, _data = _tr
+
+        # ★★ 2026-12-26（自检第 24 轮）：**M 系键集自校验**。
+        #   有些实体在 M 系上会带着【M 系根本没有的 cmdKey】走到这里，最典型的是
+        #   `button.py` 的「远程拍照」（cmdKey = mobileVehSvm，那是 X 系的 JOB 键；
+        #   M 系官方能力表里拍照是数字键 "50.0"，而 50.0 的 cmdData 至今没有
+        #   静态实证 ⇒ 我方无法下发）。此前这类命令会被原样发给 send-command，
+        #   由服务端回一个含糊的错误码，用户只看到「失败」但不知道为什么。
+        #   这里在本地就拦掉：明确说明该车型不支持、请到理想 App 操作，
+        #   既不发垃圾键，也不假装成功。
+        #   ★ 白名单 = 官方 13 命名键 + 空调家族 5 类键 + 数字键一族；
+        #     一律按**翻译后**的 key 判断（空调会被 translate 改成专属键）。
+        if key not in self._m01_known_keys():
+            _label = self._M01_KEY_LABELS.get(command_key, command_key)
+            raise LiCommandError(
+                f"该车型（理想ONE）不支持「{_label}」：M 系没有此命令键 "
+                f"({key})，请在理想汽车 App 中操作",
+                submitted=False,
+            )
         res = self.send_vehicle_command(key, _data, poll=poll)
+        # ★★ 2026-12-26（自检第 19 轮）：M 系这条通道**从不抛错**，只把
+        #   ok/resultCode/msg 放进返回字典；而实体侧（switch/lock/cover/fan/
+        #   climate/number/select/time/fridge）拿到返回值只记日志、不查 ok
+        #   → 服务端明确拒绝时 UI 照样记上乐观值、日志写「已执行」，
+        #   用户看到「点了没反应但显示成功」，也没有任何错误提示。
+        #   这里把**明确失败**翻译成 LiCommandError，交给实体既有的
+        #   label + 乐观值回滚逻辑；「轮询超时」不算失败（命令可能已生效，
+        #   与 X 系 cmd/send 的 2026-09-23 结论保持一致）。
+        _ok = bool(res.get("ok"))
+        if not _ok and res.get("definitive"):
+            _op = str(res.get("operationId") or "")
+            raise LiCommandError(
+                f"命令执行失败 ({key}): resultCode={res.get('resultCode')} "
+                f"msg={res.get('msg') or '服务端未返回原因'}",
+                request_id=_op,
+                result_code=res.get("resultCode"),
+                # 有 operationId = 任务已建（已提交给车辆）；只有同步错误码 = 未发出
+                submitted=bool(_op),
+            )
+        if not _ok:
+            _LOGGER.warning(
+                "车控结果未确认（命令可能已生效，状态以下次轮询为准） %s %s msg=%s",
+                key, _data, res.get("msg") or "")
         # 形状对齐：send_command 返回 {...}、调用方读 resultCode / msg
         return {
-            "ok": bool(res.get("ok")),
+            "ok": _ok,
+            "definitive": bool(res.get("definitive")),
             "resultCode": res.get("resultCode"),
             "msg": res.get("msg") or "",
             "operationId": res.get("operationId") or "",
@@ -3549,7 +3826,8 @@ class LiApiClient:
         except Exception as err:  # noqa: BLE001
             _LOGGER.warning("拉取任务字典失败（将沿用本地缓存）: %s", err)
             return None
-        if not isinstance(r, dict) or r.get("code") != 0:
+        if not isinstance(r, dict) or not response_code_ok(
+                r.get("code"), allow_missing=False):
             _LOGGER.warning("任务字典接口返回异常: %s",
                            (r or {}).get("msg") if isinstance(r, dict) else r)
             return None

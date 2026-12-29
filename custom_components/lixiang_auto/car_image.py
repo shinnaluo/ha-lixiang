@@ -226,7 +226,6 @@ class CarImageManager:
         if not _safe_host(url):
             _LOGGER.warning("车模图 URL 主机不在白名单内，已拒绝: %s", url[:80])
             return False
-        tmp = dest.with_suffix(".part")
         try:
             import aiohttp
             from homeassistant.helpers import aiohttp_client
@@ -237,7 +236,6 @@ class CarImageManager:
                 if resp.status != 200:
                     _LOGGER.debug("车模图下载 HTTP %s: %s", resp.status, url[:80])
                     return False
-                dest.parent.mkdir(parents=True, exist_ok=True)
                 # ★ 必须流式分块读：aiohttp 的 `read(n)` 在部分版本/响应头下
                 #   会返回不足 n 的数据（实测 231KB 的 PNG 只拿到 16384 字节），
                 #   一次性 read 不可靠。分块累加并自行判上限。
@@ -254,10 +252,19 @@ class CarImageManager:
                 _LOGGER.debug("车模图不是 PNG/JPEG，已丢弃: %s", url[:60])
                 return False
             # ★ 文件 IO 走 executor —— HA 会把事件循环里的阻塞调用记成告警
+            #   ★ 2026-12-27（自检第 63 轮）：建目录原来写在 aiohttp 的
+            #     响应循环里（`dest.parent.mkdir(...)`），`except` 里的
+            #     `tmp.exists()/unlink()` 同样在事件循环里 —— 都挪进 executor。
             def _write(d=dest, b=data):
+                d.parent.mkdir(parents=True, exist_ok=True)
                 tmp = d.with_suffix(".part")
                 tmp.write_bytes(b)
                 tmp.replace(d)
+
+            def _remove_tmp(d=dest) -> None:
+                t = d.with_suffix(".part")
+                if t.exists():
+                    t.unlink()
 
             await self.hass.async_add_executor_job(_write)
             _LOGGER.info("已缓存车模图 %s (%d 字节)", dest.name, len(data))
@@ -265,8 +272,7 @@ class CarImageManager:
         except Exception as err:  # noqa: BLE001
             _LOGGER.debug("车模图下载失败 %s: %s", url[:70], err)
             try:
-                if tmp.exists():
-                    tmp.unlink()
+                await self.hass.async_add_executor_job(_remove_tmp)
             except Exception:  # noqa: BLE001
                 pass
             return False

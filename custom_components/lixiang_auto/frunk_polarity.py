@@ -14,6 +14,11 @@ from __future__ import annotations
 
 from typing import Any
 
+try:                                  # HA 运行时（包内）
+    from .flag_values import normalize_code
+except ImportError:                   # pragma: no cover - 单测按顶层模块加载
+    from flag_values import normalize_code  # type: ignore
+
 
 def frunk_is_closed(value: Any, hmi_platform: Any) -> bool | None:
     """把原始 FrontTrunkDoor 值转为 HA cover.is_closed（None=未知）。"""
@@ -24,7 +29,12 @@ def frunk_is_closed(value: Any, hmi_platform: Any) -> bool | None:
     except (TypeError, ValueError):
         return None
 
-    if str(hmi_platform or "") == "1":
+    # ★ 2026-12-26（自检第 39 轮）：平台代号要归一再比 —— Hpcm 里
+    #   `hmi_platform` 会出现 `"1.0"` / `1.0` 这类小数形态（与
+    #   `_platform_from_vss` 2026-12-23 补过的 `"6.0"` 同一来源）。
+    #   原先裸 `str(...) == "1"` 会把 8797 车判成「其他平台」→ 走下面的
+    #   旧映射（1=关、0=开），开着的箱盖因此显示「已关闭」。
+    if normalize_code(hmi_platform) == "1":
         if v == 0:
             return True
         if v > 0:

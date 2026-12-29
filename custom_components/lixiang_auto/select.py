@@ -116,6 +116,21 @@ class LiCarChargingModeSelect(CoordinatorEntity, SelectEntity):
         self._optimistic_until: float = 0.0
         self._last_result: dict | None = None
 
+    def _is_m01(self) -> bool:
+        """本车是否走 M 系（理想ONE）的 send-command 通道。
+
+        ★ 2026-12-26（自检第 20 轮）：判据只问 API「这条命令会走哪条通道」，
+          不自己猜车型 —— 与 time.py ``_uses_rvc`` 同一口径，
+          api 上没有该方法（老桩/未来改名）时按「不是 M 系」处理。
+        """
+        fn = getattr(self._api, "_use_send_command_channel", None)
+        if fn is None:
+            return False
+        try:
+            return bool(fn())
+        except Exception:  # noqa: BLE001
+            return False
+
     def _vss(self, key: str) -> str | None:
         sig = (self.coordinator.data or {}).get("vss", {}).get(key) or {}
         v = sig.get("value")
@@ -164,6 +179,27 @@ class LiCarChargingModeSelect(CoordinatorEntity, SelectEntity):
             _LOGGER.warning("未知充电模式: %s", option)
             return
         mode = CHARGING_MODES[option]
+
+        # ★ 2026-12-26（自检第 20 轮）：M 系（理想 ONE）没有「改充电模式」这条命令。
+        #   与 time.py 第 10 轮修的是同一处通道分流边界，但 select 这里一直没拦：
+        #   M 系的 ``_M01_CMDKEY_MAP`` 把 ``remote_charge_control`` 折叠成
+        #   **「开始充电」**（``remote_charging_start``），而该键不在
+        #   「需要 cmdData 的键」白名单里 ⇒ ``OrderChargingMode`` / ``reserveStartTime``
+        #   / ``isContinue`` 会被整段丢弃。
+        #   真实后果：车主只想把「按时开始」换成「低价充电」，**车会立刻开始充电**，
+        #   模式一点没改（UI 还因为乐观更新显示新模式）—— 最典型的「看着成功」。
+        #   宁可明确拒绝（submitted=False），也不发一条会动车的错误命令。
+        if self._is_m01():
+            from .li_api import LiCommandError
+
+            raise LiCommandError(
+                "理想ONE（M 系）没有单独的「充电模式」车控命令：该 cmdKey 在 M 系"
+                "会被当成「开始充电」下发，改模式等于把车点着而模式没变。"
+                "本次已取消（未发送）—— 请在理想 App 里设置充电模式，"
+                "HA 这边只读显示。",
+                submitted=False,
+            )
+
         if getattr(self._api, "mesh_enabled", False):
             from .mesh_settings import apply_setting
 

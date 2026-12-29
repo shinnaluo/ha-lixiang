@@ -28,10 +28,27 @@ from .const import CONF_VIN, DOMAIN, LOGGER_NAME
 from .gate import require_control
 from .entity_helper import route_id_of_vin
 from .device import build_device_info
+from .flag_values import coerce_flag_number
 
 _LOGGER = logging.getLogger(LOGGER_NAME)
 
 LOCK_STATE_KEY = "lock_main"
+
+
+def _locked_from_value(value: object) -> bool | None:
+    """门锁码 → 是否已落锁；认不出的返回 None（不猜）.
+
+    ★ 2026-12-26（自检第 45 轮）：原实现是 `int(sig["value"]) == 0`。
+      `Vehicle.Body.DoorLockStatus.MainDoor` 在服务端有 `"0.0"` 这类小数
+      形态（第 39/40/42/44 轮已各自实证过同一份 JSON 里的 `.0`），
+      `int("0.0")` 直接 ValueError → `is_locked` 返回 None → 门锁实体在
+      HA 里显示 unknown（用户以为集成坏了，其实是「已落锁」）。
+      0 = 已落锁 → True；非 0 = 未落锁 → False；空串/认不出的 → None。
+    """
+    if isinstance(value, str) and not value.strip():
+        return None            # 空串 = 信号本身没内容，别当成「已落锁」
+    n = coerce_flag_number(value)
+    return None if n is None else n == 0
 CMD_LOCK = "remoteVehLockControl"
 # ★ lockSw: "1"=解锁, "0"=落锁（实测）
 DATA_LOCK = {"lockSw": "0"}
@@ -89,10 +106,7 @@ class LiCarDoorLock(CoordinatorEntity, LockEntity):
         sig = (self.coordinator.data or {}).get("vss", {}).get(LOCK_STATE_KEY)
         if not sig or sig.get("value") is None:
             return None
-        try:
-            return int(sig["value"]) == 0
-        except (TypeError, ValueError):
-            return None
+        return _locked_from_value(sig.get("value"))
 
     @property
     def extra_state_attributes(self) -> dict:

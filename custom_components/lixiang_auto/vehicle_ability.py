@@ -63,6 +63,11 @@ from typing import Any
 
 from .const import LOGGER_NAME
 
+try:                                  # 集成内：包内相对导入
+    from .flag_values import normalize_code
+except (ImportError, KeyError):       # 单文件直跑 / 裸 exec（无包上下文）
+    from flag_values import normalize_code
+
 _LOGGER = logging.getLogger(LOGGER_NAME)
 
 _CONFIG_DIR = Path(__file__).parent / "vehicle_configs"
@@ -212,8 +217,18 @@ class VehicleAbility:
 
     @property
     def platform(self) -> str:
-        """平台代号（"1" = M 平台 / "2" = X 平台）。"""
-        return str((self._cfg or {}).get("platform", ""))
+        """平台代号（"1" = M 平台 / "2" = X 平台）。
+
+        ★ 2026-12-26（自检第 46 轮）：这里原先裸 `str(cfg["platform"])` ——
+          能力表 JSON 里的 `platform` 与 Hpcm 同源（服务端下发），第 39 轮已
+          实证同一份 JSON 里数值代号会出现 `"1.0"` / 小数 `1.0` 形态。裸 str()
+          会把它们变成 `"1.0"`，于是 `m01_state.is_m_series`（`platform == '1'`）
+          判否 → 通道分流从 real-time-state 掉到 VSS/HTTP：M 系车**全部车控失效**
+          （且 features 的 platform 门控也跟着判错，多建出恒 unknown 的死实体）。
+          统一走 `normalize_code`：`1` / `"1"` / `" 1 "` / `1.0` / `"1.0"` 全归一成
+          `"1"`；bool/None/认不出的代号 → `""`（"未知"而不是编一个平台号）。
+        """
+        return normalize_code((self._cfg or {}).get("platform", ""))
 
     @property
     def is_bev(self) -> bool:
@@ -287,6 +302,12 @@ class VehicleAbility:
     # ------------------------------------------------------------------
     # ① 等价 App 的 getAbilityLeven(tag)
     # ------------------------------------------------------------------
+    def temperature_level_support_version(self, tag: str) -> str:
+        for item in ((self._cfg or {}).get("temp") or {}).get("config") or []:
+            if item.get("key") == tag:
+                return str(item.get("levelSupportVersion") or "")
+        return ""
+
     def ability_level(self, tag: str) -> int:
         """能力等级（等价 App 的 getAbilityLeven）。
 

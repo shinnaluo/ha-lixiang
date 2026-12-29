@@ -25,6 +25,7 @@ try:  # HA package
 except ImportError:  # direct unit-test import with integration dir on sys.path
     import ss4
 from .auth import AuthorizationError, CALLBACK, CLIENT, import_credentials, validate
+from .codes import code_is_ok, flag_state
 
 API_APP = "https://api-app.lixiang.com"
 ID_AUTH = "https://id.lixiang.com/api/auth"
@@ -205,7 +206,7 @@ def request_iot2(api, credential_text):
         body = response.json()
     except ValueError as err:
         raise AuthorizationError("IoT2 KMS 返回非 JSON") from err
-    if not isinstance(body, dict) or str(body.get("code")) != "0" or not body.get("success"):
+    if not _kms_response_ok(body):
         code = body.get("code") if isinstance(body, dict) else None
         raise AuthorizationError(f"IoT2 KMS 拒绝授权 (code={code})")
     data = body.get("data") or {}
@@ -213,6 +214,23 @@ def request_iot2(api, credential_text):
     if not isinstance(jwt, str) or not jwt:
         raise AuthorizationError("IoT2 KMS 未返回 jwt")
     return jwt
+
+
+def _kms_response_ok(body) -> bool:
+    """IoT2 KMS 授权响应是否成功（唯一次判定；模块级纯函数，便于单测）。
+
+    ★ 2026-12-27（自检第 60 轮）：原来
+        `str(body.get("code")) != "0" or not body.get("success")`
+      —— `code` 是 ``0.0``（JSON 浮点）时 `str(...)` 得 ``"0.0"`` ⇒ 判失败
+      （「IoT2 KMS 拒绝授权 (code=0.0)」）；而 `success` 是 ``"false"``/``"0"``
+      这类字符串时反而为真（「非空即真」）。两处都改成形态归一：
+      `code` 必须存在且为成功码，`success` 必须明确为真。
+    """
+    return (
+        isinstance(body, dict)
+        and code_is_ok(body.get("code"), allow_missing=False)
+        and flag_state(body.get("success")) is True
+    )
 
 
 def _role_id(api):

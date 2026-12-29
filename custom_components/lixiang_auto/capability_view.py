@@ -172,7 +172,10 @@ def capability_view(
             status = PENDING
         # ③ ★ 有【明确能力位】且该位关闭 ⇒ 不支持
         #    （只有能力位能证明"不支持"；缺信号不能）
-        elif _ability_denies(ability, key, energy_type=energy_type):
+        elif _ability_denies(ability, key):
+            status = UNSUPPORTED
+        # ③b ★ 能源类型排除也是明确证据（纯电无燃油/无燃油续航）
+        elif energy_excludes(key, energy_type):
             status = UNSUPPORTED
         # ④ 有信号 ⇒ 可用
         elif all(present):
@@ -185,11 +188,32 @@ def capability_view(
     return out
 
 
-def _ability_denies(ability: Any, key: str, *, energy_type: str) -> bool:
+def _ability_denies(ability: Any, key: str) -> bool:
     """能力表是否【明确】判定该功能不存在。
 
     ★ 只有返回 True 才允许判"不支持" —— 这正是本次 5 档化的核心：
       把"能力表没有这个 tag"从"不支持"里排除出去。
+
+    ★ 2026-12-26（自检第 31 轮）修一个把这条原则打穿的真 bug：
+      原实现是
+
+          if not ability.has(tag):
+              level = ability.ability_level(tag)
+              if level:          # ← 真值判断
+                  return True
+
+      而真实 `VehicleAbility.ability_level()` 对**未配置的 tag** 返回
+      `DEFAULT_ABILITY_LEVEL = 2`（见 vehicle_ability.py:290-306，那是
+      「表里压根没提」的哨兵值，不是"有硬件"）。2 是真值 ⇒ 表里没这个 tag
+      的功能反而被判「不支持」—— 正好是理想 ONE 座椅实体全被跳过的那类失效。
+      原来的单测之所以没抓到：替身 `ability_level` 对缺失 tag 返回 0，
+      与生产语义不一致（生产是 2）。
+
+      现在改成先问 `is_configured()`（"配置里有没有提"），再按等级判：
+        · 未配置            → 无证据 → 不判不支持
+        · 配置了且等级 1    → 明确无硬件 → 不支持
+        · 配置了且等级 ≥2   → 有硬件（只是这次没信号）→ 不判不支持
+      对没有 `is_configured` 的旧式对象退回「只有明确 1 才算」。
     """
     if ability is None:
         return False
@@ -201,13 +225,15 @@ def _ability_denies(ability: Any, key: str, *, energy_type: str) -> bool:
         return False
     # 能力位明确存在且为 False/0 ⇒ 不支持
     try:
-        if not ability.has(tag):
-            # ⚠️ 关键：has()==False 在"表里没这个 tag"时也会成立
-            #   ⇒ 必须再确认表里【确实没有】这个 tag（而不是"存在但关闭"）
-            level = ability.ability_level(tag)
-            if level:            # 存在但等级低 ⇒ 也算明确不支持
-                return True
-            return False         # 表里没这个 tag ⇒ 无证据 ⇒ 不判
+        if ability.has(tag):
+            return False          # 有该硬件
+        is_configured = getattr(ability, "is_configured", None)
+        if callable(is_configured):
+            if not is_configured(tag):
+                return False      # ⚠️ 配置里没提这个 tag ⇒ 未知，不是"不支持"
+            return int(ability.ability_level(tag)) <= 1   # 1 = 明确无硬件
+        # 旧式对象（无 is_configured）：只有明确 1 才算证据
+        return int(ability.ability_level(tag)) == 1
     except Exception:  # noqa: BLE001 - 能力表异常不该让视图崩
         return False
     return True

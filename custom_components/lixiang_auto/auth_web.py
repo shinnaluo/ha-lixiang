@@ -96,21 +96,37 @@ def mark_trusted(tok: str) -> None:
         s["trusted"] = True
 
 
+#: 模板只随包发布、运行期不会变 —— 读一次缓存（None = 还没读）
+_TEMPLATE: str | None = None
+
+
 def _load_login_html() -> str:
-    """读取登录辅助页面的 HTML 模板。
+    """读取登录辅助页面的 HTML 模板（**同步**，调用方必须扔进 executor）.
 
     ★ 2026-09-23 外置（架构方案 2.7）：
       原先内联 113 行 HTML 在 Python 文件里 —— 改一行样式要动 .py、
       无语法高亮、diff 噪音大。现改为独立 .html 文件。
+
+    ★ 2026-12-27（自检第 63 轮）：本函数是同步读盘，原来被
+      `LiXiangLoginView.get`（async）直接调用 —— 每次打开登录辅助页都在
+      事件循环里做一次 `open()+read()`，HA 会记
+      `Detected blocking call to open inside the event loop`；磁盘慢的时候
+      连带把实体轮询、自动化、前端请求一起卡住。现在：
+        · 进程内只读一次（模板随包发布，运行期不会变）；
+        · 调用方一律 `await hass.async_add_executor_job(_load_login_html)`。
+      读盘失败（模板缺失）抛 `OSError`，由视图换成 500 页面，不再吐 traceback。
 
     模板占位符（运行时替换）：
       %%LOGIN_URL%%    理想官方登录页地址（带 device_id）
       %%DEVICE_ID%%    本次登录使用的 device_id
       %%TOKEN%%        辅助页面会话 token
     """
-    path = os.path.join(os.path.dirname(__file__), "login_page.html")
-    with open(path, encoding="utf-8") as fh:
-        return fh.read()
+    global _TEMPLATE
+    if _TEMPLATE is None:
+        path = os.path.join(os.path.dirname(__file__), "login_page.html")
+        with open(path, encoding="utf-8") as fh:
+            _TEMPLATE = fh.read()
+    return _TEMPLATE
 
 
 
@@ -171,7 +187,14 @@ class LiXiangLoginView(HomeAssistantView):
             "response_type": "code",
             "device_id": dev,
         })
-        html = (_load_login_html()
+        try:
+            template = await hass.async_add_executor_job(_load_login_html)
+        except OSError as err:
+            _LOGGER.error("登录辅助页面模板缺失/不可读: %s", err)
+            return web.Response(
+                text="<h3>登录页面资源缺失</h3><p>请重新安装集成后重试。</p>",
+                content_type="text/html", status=500)
+        html = (template
                 .replace("%%LOGIN_URL%%", login_url)
                 .replace("%%ALT_LOGIN_URL%%", alt_url)
                 .replace("%%DEVICE_ID%%", dev)

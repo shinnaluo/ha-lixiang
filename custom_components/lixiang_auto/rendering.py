@@ -37,6 +37,7 @@
 from __future__ import annotations
 
 import json
+import math
 from typing import Any
 
 # ★ 2026-09-23 修复：抽 rendering.py 时漏了这两个 import，
@@ -132,6 +133,87 @@ _STAT_MILEAGE_FIELDS = {
     "stat_cd_mileage":     "cdMileage",         # 纯电（CD）里程
     "stat_ad_days":        "adMileageDate",     # 辅助驾驶天数（天，非米）
 }
+
+
+def _time_text(value: Any) -> str:
+    """把 `startTime` / `endTime` 这类时间字段归一成文本；未设置时返回 "".
+
+    ★ 2026-12-26（自检第 41 轮）：供 `battery_keep_warm` 判「有没有预热计划」。
+      服务端的「未设置」有多种写法（空串、`"0"`、`"--"`、`null` 字面量），
+      裸真值判断会把它们一律当成「有时间」。
+    """
+    if value is None or isinstance(value, bool):
+        return ""
+    text = str(value).strip().strip('"').strip("'").strip()
+    if text.lower() in ("", "0", "0.0", "null", "none", "--"):
+        return ""
+    return text
+
+
+def _flag_number(value: Any) -> int | None:
+    """裸标志位 → 0/1；JSON 容器与认不出的形态 → None."""
+    try:
+        from .flag_values import coerce_flag_number
+    except ImportError:  # pragma: no cover - 单测路径
+        from flag_values import coerce_flag_number  # type: ignore[no-redef]
+
+    return coerce_flag_number(value)
+
+
+def _flag_text(value: Any) -> str:
+    """裸标志位（`"0"`/`"1"`/`true`/小数形态）→「已开启 / 已关闭」；认不出 → unknown."""
+    n = _flag_number(value)
+    if n is None:
+        return STATE_UNKNOWN
+    return "已开启" if n else "已关闭"
+
+_SEAT_LEVEL_TEXT = {0: "关", 1: "低", 2: "中", 3: "高"}
+_SCHEDULED_CHARGE_TEXT = {0: "未预约", 1: "已预约", 2: "充电中"}
+_SUNSHADE_TEXT = {0: "关闭", 1: "打开"}
+
+
+def _code_int(value: object) -> int | None:
+    """把枚举/档位码归一成 int；认不出的（含 bool、NaN、非整数小数）返回 None.
+
+    ★ 2026-12-26（自检第 44 轮）：原先四处档位/枚举文案用的是
+      `int(val) if str(val).isdigit() else -1` —— 只认**纯数字字符串**。
+      服务端同一份 JSON 里既有 `1` 也有 `1.0` / `"1.0"`（第 39/40/42 轮
+      已各自实证过 `.0` 形态），于是 `str(1.0)`＝`"1.0"` → isdigit 为假 →
+      落进 `.get(-1, val)` 的兜底，**把原始 `1.0` 直接当实体状态输出**：
+      座椅加热显示 "1.0"（而不是「低」）、预约充电状态显示 "1.0"（而不是
+      「已预约」）、遮阳帘显示 "1.0"（而不是「打开」）。
+    """
+    if value is None or isinstance(value, bool):
+        return None                  # True/False 不是档位码，别猜成 1/0
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float):
+        if not math.isfinite(value) or value != int(value):
+            return None
+        return int(value)
+    if isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return None
+        body = text[1:] if text[0] in "+-" else text
+        if body.isdigit():
+            return int(text)
+        try:
+            num = float(text)
+        except ValueError:
+            return None
+        if not math.isfinite(num) or num != int(num):
+            return None
+        return int(num)
+    return None                      # list / dict 等异常形态
+
+
+def _code_text(mapping: dict, value: object) -> object:
+    """码 → 文案；码认不出或不在表里时**原样返回入参**（保持旧卡片行为）."""
+    code = _code_int(value)
+    if code is None:
+        return value
+    return mapping.get(code, value)
 
 
 def render_value(
@@ -355,13 +437,13 @@ def render_value(
             return _tr
         return "—"
     if key.startswith("seat_") and key.endswith("_heat"):
-        return {0: "关", 1: "低", 2: "中", 3: "高"}.get(int(val) if str(val).isdigit() else -1, val)
+        return _code_text(_SEAT_LEVEL_TEXT, val)
     if key.startswith("seat_") and key.endswith("_vent"):
-        return {0: "关", 1: "低", 2: "中", 3: "高"}.get(int(val) if str(val).isdigit() else -1, val)
+        return _code_text(_SEAT_LEVEL_TEXT, val)
     if key == "scheduled_charge_switch":
         return "已开启" if int(val) else "已关闭"
     if key == "scheduled_charge_state":
-        return {0: "未预约", 1: "已预约", 2: "充电中"}.get(int(val) if str(val).isdigit() else -1, val)
+        return _code_text(_SCHEDULED_CHARGE_TEXT, val)
     if key.startswith("tire_") and key.endswith("_warning"):
         return "正常" if not int(val) else "告警"
     if key == "tpms_status":
@@ -380,9 +462,29 @@ def render_value(
         except (ValueError, TypeError):
             return val
     if key == "sunshade":
-        return {0: "关闭", 1: "打开"}.get(int(val) if str(val).isdigit() else -1, val)
-    if key in ("battery_keep_warm",):
-        return "已开启" if val else "已关闭"
+        return _code_text(_SUNSHADE_TEXT, val)
+    if key == "battery_keep_warm":
+        # ★ 2026-12-26（自检第 41 轮）：原写法 `return "已开启" if val else "已关闭"`
+        #   是「非空即真」—— 而 `Vehicle.APP.BMS.KeepWarm` 的值恒为非空 JSON 串
+        #   （{"startTime":…,"endTime":…}），于是传感器「电池预热」永远显示
+        #   「已开启」，把预热计划关掉也照样显示开着。
+        #   而下面（「复杂 JSON 信号」段）原本真解析 startTime 的那个分支
+        #   永远执行不到 —— 死代码，本轮一并删掉。
+        #   语义按那个分支的意图：**有预热开始时间才算开启**；startTime 为
+        #   空 / "0" / "--" 视为未设置。若服务端哪天把该信号退回成裸标志位
+        #   （"0"/"1"/"true"），也按布尔语义兜底（不能让状态掉成 unknown）。
+        flag = _flag_number(val)          # 裸标志位 / 布尔先走归一
+        if flag is not None:
+            return "已开启" if flag else "已关闭"
+        try:
+            o = json.loads(val) if isinstance(val, str) else val
+        except (ValueError, TypeError):
+            # 空串 = 服务端没给内容（信号本身存在），按「未设置」处理；
+            # 其它解析失败（半截 JSON）才是 unknown。
+            return "已关闭" if isinstance(val, str) and not val.strip() else STATE_UNKNOWN
+        if isinstance(o, dict):
+            return "已开启" if _time_text(o.get("startTime")) else "已关闭"
+        return _flag_text(o)          # 既不是 dict 也不是标志位 → unknown
     if key == "svm_filekey" and isinstance(val, str):
         try:
             o = json.loads(val)
@@ -474,12 +576,6 @@ def render_value(
         try:
             o = json.loads(val) if isinstance(val, str) else val
             return f"EEA{o.get('eea', '?')}"
-        except (ValueError, TypeError, AttributeError):
-            return STATE_UNKNOWN
-    if key == "battery_keep_warm":
-        try:
-            o = json.loads(val) if isinstance(val, str) else val
-            return "已开启" if o.get("startTime") else "已关闭"
         except (ValueError, TypeError, AttributeError):
             return STATE_UNKNOWN
     if key == "scheduled_charge_start":

@@ -18,7 +18,17 @@ from __future__ import annotations
 import hashlib
 from typing import Any
 
-from .const import CONF_VIN, DOMAIN
+from .const import (
+    CONF_ENABLE_CONTROL,
+    CONF_ENABLE_NOTIFY_POLL,
+    CONF_ENABLE_TASK_MASTER,
+    CONF_VIN,
+    DEFAULT_ENABLE_CONTROL,
+    DEFAULT_ENABLE_NOTIFY_POLL,
+    DEFAULT_ENABLE_TASK_MASTER,
+    DOMAIN,
+)
+from .flag_values import coerce_flag_number
 
 
 def route_id_of_vin(vin: str | None) -> str:
@@ -68,14 +78,58 @@ def route_id_of(entry: Any = None, config_entry: Any = None) -> str:
     return "default"
 
 
+def option_flag(options: Any, key: str, default: bool = True) -> bool:
+    """读一个布尔选项：字符串形态的假值（"false"/"0"/"off"）算「关」。
+
+    ★ 2026-12-26（自检第 35 轮）：集成里三个布尔选项
+      （`enable_control` / `enable_task_master` / `enable_notify_poll`）
+      的读法原来各写一遍、全是 `bool(opts.get(key, default))` ——「非空即真」。
+      options 里若是 YAML 导入 / 手改 `.storage` / 旧迁移留下的字符串形态，
+      `bool("false")` 为真 → 选项里明明关掉了，后台照样按原节奏请求
+      （通知轮询 60s 一次、任务列表轮询照旧）。统一走 `flag_values` 归一；
+      **认不出的值**（None、中文状态串）才落回 `default`，与改动前口径一致。
+    """
+    getter = getattr(options, "get", None)
+    if not callable(getter):
+        return default
+    try:
+        raw = getter(key, default)
+    except Exception:  # noqa: BLE001
+        return default
+    n = coerce_flag_number(raw)
+    return default if n is None else bool(n)
+
+
 def control_enabled(entry: Any) -> bool:
-    """是否允许车控（enable_control 选项，默认开启）。"""
-    opts = getattr(entry, "options", None) or {}
-    return bool(opts.get("enable_control", True))
+    """是否允许车控（enable_control 选项，默认开启）。
+
+    ★ 第 34 轮：这里（以及 `gate._enabled` 里那份重复实现）原来是
+      `bool(opts.get(...))` —— 又一次「非空即真」。options 里若存的是字符串形态
+      `"false"` / `"0"` / `"off"`，`bool("false")` 为真 → 用户在选项里看着是
+      「关掉了远程控制」，实际每个写操作照样下发。门禁判「关」还是「开」
+      属于安全语义，统一走 `flag_values` 归一（第 35 轮收敛到 `option_flag`）。
+    """
+    return option_flag(getattr(entry, "options", None), CONF_ENABLE_CONTROL,
+                       DEFAULT_ENABLE_CONTROL)
+
+
+def task_master_enabled(entry: Any) -> bool:
+    """任务大师轮询开关（`enable_task_master`，默认开）。"""
+    return option_flag(getattr(entry, "options", None), CONF_ENABLE_TASK_MASTER,
+                       DEFAULT_ENABLE_TASK_MASTER)
+
+
+def notify_poll_enabled(entry: Any) -> bool:
+    """通知轮询开关（`enable_notify_poll`，默认开）。"""
+    return option_flag(getattr(entry, "options", None), CONF_ENABLE_NOTIFY_POLL,
+                       DEFAULT_ENABLE_NOTIFY_POLL)
 
 
 __all__ = [
     "route_id_of",
     "route_id_of_vin",
+    "option_flag",
     "control_enabled",
+    "task_master_enabled",
+    "notify_poll_enabled",
 ]

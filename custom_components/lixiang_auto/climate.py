@@ -41,7 +41,55 @@ from homeassistant.helpers.update_coordinator import CoordinatorEntity
 from .const import CONF_VIN, DOMAIN, LOGGER_NAME
 from .gate import require_control
 from .entity_helper import route_id_of_vin
+from .flag_values import as_flag, coerce_flag_number, signal_seconds
 from .device import build_device_info
+
+
+# --------------------------------------------------------------------------
+# 空调开关 / 风速读法（自检第 55 轮）
+# --------------------------------------------------------------------------
+def _ac_on_state(val: Any) -> bool | None:
+    """`ac_on`（Vehicle.Cabin.AC.FOffStatus）的读法：True=运行 / False=停止 / None=认不出。
+
+    ★ 2026-12-27：`_ac_running` 的兜底分支原是
+      `str(val).strip().upper() not in ("0", "OFF", "FALSE")` —— **非空即真**：
+      空串（信号在但值为空）、`"N/A"`、`"--"`、`"unknown"` 全部被读成「运行中」。
+      这类占位串在服务端确有先例（第 40 轮冰箱能力就撞过 `"N/A"` → 当成「有冰箱」）。
+      后果：空调在**没有任何可信信号**时显示「制冷/制热」；`async_set_temperature`
+      也会据此认为「空调在跑」而真下发命令。
+      数字路径的 `int(float(val)) == 1` 另把 `2` 直接判成「停止」，同样是猜。
+
+    统一走 `coerce_flag_number`：1 → 运行、0 → 停止，其它数字（含 2）与认不出的
+    串 → None（交调用方按「未知」处理；空串另按「没上报」而不是「假」）。
+    """
+    if val is None:
+        return None
+    if isinstance(val, str) and not val.strip():
+        return None
+    num = coerce_flag_number(val)
+    if num is None:
+        return None
+    if num == 1:
+        return True
+    if num == 0:
+        return False
+    return None
+
+
+def _fan_speed_running(val: Any) -> bool | None:
+    """风速档位的读法：>0 → 运行；0 → 停止；认不出 → None（别猜）。
+
+    与 `_ac_on_state` 的区别只是「非零即运行」—— 风速是 1/2/3 档而不是 0/1 开关。
+    """
+    if val is None:
+        return None
+    if isinstance(val, str) and not val.strip():
+        return None
+    num = coerce_flag_number(val)
+    if num is None:
+        return None
+    return num > 0
+
 
 _LOGGER = logging.getLogger(LOGGER_NAME)
 
@@ -150,18 +198,37 @@ class LiCarClimate(CoordinatorEntity, ClimateEntity):
         """
         val = self._sig(KEY_AC_ON)
         if val is not None:
-            try:
-                return int(float(val)) == 1
-            except (TypeError, ValueError):
-                return str(val).strip().upper() not in ("0", "OFF", "FALSE")
+            state = _ac_on_state(val)
+            if state is not None:
+                return state
+            # ★ 自检第 55 轮：认不出的值（"N/A" / 空串 / 2）不再猜「在运行」，
+            #   改看风速 —— 与「无信号」同口径。
         # 回退：用风速推断（旧逻辑）
         val = self._sig(KEY_FAN_SPEED)
         if val is None:
             return None
-        try:
-            return int(float(val)) > 0
-        except (TypeError, ValueError):
-            return str(val).strip().upper() not in ("0", "OFF", "FALSE", "CLOSED", "NONE")
+        return _fan_speed_running(val)
+
+    def _optimistic_switch(self) -> bool | None:
+        """乐观开关值（带 TTL）。过期即作废，把决定权交回 VSS。
+
+        ★ 2026-12-26（自检第 38 轮）：`hvac_mode` 原先直接读
+          `if self._optimistic_on is False`，**不看 `_optimistic_until`** ——
+          一旦从 HA 关过空调，`_optimistic_on` 就钉死在 False，全库只有
+          `_dispatch` 的失败分支会清它。于是命令被车端忽略、或随后在车机 /
+          App 里把空调打开，HA 仍永久显示「关闭」；`async_set_temperature`
+          也据此静默不下发（点了没反应）。同模块的 `_optimistic_temp`
+          和 cover / switch 的乐观布尔都按 TTL 失效，这里补齐。
+        """
+        if self._optimistic_on is None:
+            return None
+        import time as _t
+
+        if _t.monotonic() < self._optimistic_until:
+            return self._optimistic_on
+        self._optimistic_on = None
+        self._optimistic_mode = None
+        return None
 
     @property
     def hvac_mode(self) -> HVACMode | None:
@@ -169,7 +236,7 @@ class LiCarClimate(CoordinatorEntity, ClimateEntity):
 
         车辆未上报明确模式时: 若空调运行且车内温度高于设定温度 → 制冷, 否则制热。
         """
-        if self._optimistic_on is False:
+        if self._optimistic_switch() is False:
             return HVACMode.OFF
         running = self._ac_running()
         if running is None:
@@ -240,7 +307,14 @@ class LiCarClimate(CoordinatorEntity, ClimateEntity):
         }
         defrost = self._sig(KEY_DEFROST)
         if defrost is not None:
-            attrs["defrost"] = bool(defrost)
+            # ★ 2026-12-26（自检第 32 轮）：原写法是直接把原始值丢给 bool() 真值判断
+            #   —— 服务端把车端数值当字符串回来（"0"/"1"，偶发 "0.0"），
+            #   而**任何非空字符串都是真**：除霜关闭时上报 "0" 也显示「除霜中」。
+            #   与 `_ac_running` / `binary_sensor.is_on` 统一走归一表；
+            #   认不出（中文状态串等）就不写这个属性，不凭「非空即真」猜。
+            flag = as_flag(defrost)
+            if flag is not None:
+                attrs["defrost"] = flag
         fan = self._sig(KEY_FAN_SPEED)
         if fan is not None:
             attrs["fan_speed"] = fan
@@ -284,6 +358,9 @@ class LiCarClimate(CoordinatorEntity, ClimateEntity):
         if temp is None:
             return
         temp = max(MIN_TEMP, min(MAX_TEMP, float(temp)))
+        # ★ 第 38 轮：先结算乐观开关（顺带清掉过期值），再动 _optimistic_until ——
+        #   否则下面刷新时间戳会给早已过期的「乐观关闭」续命。
+        optimistic_off = self._optimistic_switch() is False
         if self._uses_limesh_ac():
             await self._dispatch({
                 "acCtrlType": "setACTemp",
@@ -302,7 +379,7 @@ class LiCarClimate(CoordinatorEntity, ClimateEntity):
         import time as _t2
         self._optimistic_until = _t2.monotonic() + OPTIMISTIC_TTL
         running = self._ac_running()
-        if self._optimistic_on is False or running is False:
+        if optimistic_off or running is False:
             # 空调当前关闭 → 只记录温度, 等用户开机时下发
             self.async_write_ha_state()
             return
@@ -373,23 +450,45 @@ class LiCarClimate(CoordinatorEntity, ClimateEntity):
         self.async_write_ha_state()
         await self.coordinator.async_request_refresh()
 
-    def _ac_switch_sample(self) -> tuple[bool | None, str]:
-        signal = ((self.coordinator.data or {}).get("vss") or {}).get(KEY_AC_ON) or {}
-        value = str(signal.get("value")).strip().upper()
-        if value in ("1", "1.0", "ON", "TRUE"):
-            return True, signal.get("ts") or ""
-        if value in ("0", "0.0", "OFF", "FALSE"):
-            return False, signal.get("ts") or ""
-        return None, ""
+    def _ac_switch_sample(self) -> tuple[bool | None, object]:
+        """读 `ac_on` 的 (开关语义, 原始 ts)。
 
-    async def _confirm_ac_switch(self, before: tuple[bool | None, str], expected: bool) -> bool:
-        """回读 VSS：仅当开关状态从「相反」翻到「预期」且时间戳更新才确认成功。
+        ★ 2026-12-27（自检第 61 轮）：这里原先自带**第二份白名单**
+          `value in ("1", "1.0", "ON", "TRUE")` —— 与 `_ac_running` 用的
+          `_ac_on_state` 同一语义的两份实现，形态覆盖已经分叉（`"1.00"`、
+          `"01"` 一类文本浮点在读侧判「运行」，在这里却读不出）：
+          回读确认拿不到 before 状态 → 明明执行了也报「空调控制失败」。
+          改调 `_ac_on_state`（唯一实现）；`vss` 里该键不是 dict 时按「没有信号」，
+          不做 `.get` 猜（否则一串 str 进来直接 AttributeError）。
+        """
+        signal = ((self.coordinator.data or {}).get("vss") or {}).get(KEY_AC_ON)
+        if not isinstance(signal, dict):
+            return None, ""
+        return _ac_on_state(signal.get("value")), signal.get("ts")
 
-        before = 发命令前的 (状态, ts)。状态未知（None）或无 ts → 不确认，
-        避免把「本来就是这样」误判成命令生效。
+    async def _confirm_ac_switch(
+        self, before: tuple[bool | None, object], expected: bool
+    ) -> bool:
+        """回读 VSS：仅当开关状态从「相反」翻到「预期」且时间戳**确实更新**才确认。
+
+        before = 发命令前的 (状态, ts)。状态未知（None）或 ts 不是可信时间戳
+        → 不确认，避免把「本来就是这样」或「从未上报（ts=0）」误判成命令生效。
+
+        ★ 2026-12-27（自检第 61 轮）：时间戳比较原先是**原始串** `timestamp > before_ts`：
+
+          · M 系 ts 是 epoch 数字串（秒 / 毫秒都可能）——位数不同时字典序完全
+            不等于时间序：同一时刻 `"1735678800000"` > `"1735678800"` 恒真 ⇒
+            同一帧都能被当成「更新了」→ 假确认成功；
+          · X 系 ts 是本地时间文本，字典序恰好对，但无任何校验；
+          · before_ts 为 `"0"`（从未上报）时是真值字符串，`not before_ts` 拦不住，
+            于是不可信基线也能确认成功。
+
+          改走 `signal_seconds()`：两端都归一成 Unix 秒再比，任一端认不出
+          （`"0"`/空串/非时间串/None）一律按「无法证明已更新」不确认。
         """
         before_state, before_ts = before
-        if before_state is None or before_state == expected or not before_ts:
+        before_at = signal_seconds(before_ts)
+        if before_state is None or before_state == expected or before_at is None:
             return False
         try:
             await self.coordinator.async_request_refresh()
@@ -397,9 +496,11 @@ class LiCarClimate(CoordinatorEntity, ClimateEntity):
             _LOGGER.debug("空调回执未确认，状态回读异常", exc_info=True)
             return False
         state, timestamp = self._ac_switch_sample()
+        after_at = signal_seconds(timestamp)
         return (self.coordinator.last_update_success
                 and state is expected
-                and timestamp > before_ts)
+                and after_at is not None
+                and after_at > before_at)
 
 
 def _temp_as_number(temp: float) -> int | float:

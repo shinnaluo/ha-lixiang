@@ -339,7 +339,8 @@ class TestSentryCoverage:
     def test_sentry_payload_not_stripped(self):
         """哨兵需要带 cmdData ⇒ 必须在白名单里，否则会被清空。"""
         src = (MOD / "li_api.py").read_text(encoding="utf-8")
-        i = src.find("_M01_CMDDATA_KEYS")
+        # ★ 锚定声明行（注释里出现裸名会挪走切片起点，见第 23 轮）
+        i = src.find("_M01_CMDDATA_KEYS: tuple")
         j = src.find(")", i)
         assert '"55.0"' in src[i:j], "哨兵须在 cmdData 白名单（否则参数被清空）"
 
